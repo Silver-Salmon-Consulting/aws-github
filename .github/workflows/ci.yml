@@ -6,7 +6,7 @@ name: CI
 # validate  lints every CloudFormation template (cfn-lint, which needs no AWS
 #           credentials) and runs the tests of the runner Lambdas. It runs on every
 #           push, pull request, tag, weekly run and manual run. Its job name,
-#           "validate", is the required check of the main branch ruleset.
+#           "Validate", is the required check of the main branch ruleset.
 # changes   decides which images need building (see below).
 # build     builds and publishes the images for the hosted-runners stack to GHCR, each
 #           one only when something it is made of changed:
@@ -54,6 +54,7 @@ concurrency:
 
 jobs:
   validate:
+    name: Validate
     runs-on: ubuntu-latest
     steps:
       - name: Checkout

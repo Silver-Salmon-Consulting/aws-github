@@ -11,8 +11,9 @@
 #   - gives up a runner that gets no job in REUSE_IDLE_SECONDS. It never just
 #     kills it: the Lambda deletes the registration first, and GitHub refuses if
 #     a job has just been assigned.
-#     While a job is running it makes no call. If the Lambda cannot be called and the
-#     runner is idle, the task stops (exit code 1) instead of idling.
+#     While a job is running it makes no call. It asks at most REUSE_MAX_ASKS (3) times in
+#     all, failed calls included; when they are used up and the runner is still not removed,
+#     the task quits (exit code 1) instead of waiting.
 #   - for a reusable runner (REUSE=true), cleans up after a job and asks the
 #     Lambda for another registration.
 #
@@ -36,6 +37,7 @@ REUSE_FUNCTION="${REUSE_FUNCTION:-}"
 REUSE_IDLE_SECONDS="${REUSE_IDLE_SECONDS:-0}"
 FIRST_IDLE_SECONDS="${FIRST_IDLE_SECONDS:-300}" # wait for the job it was started for
 MAX_JOBS="${REUSE_MAX_JOBS:-20}"
+MAX_ASKS="${REUSE_MAX_ASKS:-3}"                # idle checks to the Lambda before the task quits
 MAX_AGE="${REUSE_MAX_AGE_SECONDS:-3600}"        # no new registration after this
 POLL="${SUPERVISOR_POLL_SECONDS:-5}"
 # Changes here mean a job altered the system, so the task is not reused.
@@ -72,10 +74,11 @@ job_running() {
 }
 
 # Waits for the runner to finish. A runner that stays idle is given up, but only
-# once GitHub has agreed to delete it. Returns 0 when the runner finished, 1 when it
-# was given up, and 2 when the Lambda could not be reached while the runner was idle.
+# once GitHub has agreed to delete it. Asking the Lambda is capped at MAX_ASKS calls in
+# all, failed ones included: when they are used up the task just quits. Returns 0 when
+# the runner finished, 1 when it was given up, and 2 when the task quit after the asks.
 wait_for_runner() {
-  local limit=$1 start=$SECONDS answer try waited=$1
+  local limit=$1 start=$SECONDS answer asks=0 waited=$1
   if ((limit > 0)); then
     log "waiting up to ${limit}s for a job for runner $RUNNER_ID"
   else
@@ -88,11 +91,13 @@ wait_for_runner() {
         limit=0 # a job is running, so the runner is not idle: no call, just wait for it
         continue
       fi
-      log "idle check at ${waited}s: no job yet, asking the reuse Lambda to remove runner $RUNNER_ID"
-      for try in 1 2 3; do
+      answer=""
+      while ((asks < MAX_ASKS)); do
+        asks=$((asks + 1))
+        log "idle check at ${waited}s: no job yet, asking the reuse Lambda to remove runner $RUNNER_ID (ask $asks of $MAX_ASKS)"
         answer="$(ask "{\"action\":\"retire\",\"runner_id\":$RUNNER_ID}")" && break
         answer=""
-        log "reuse Lambda call failed (try $try of 3)"
+        log "reuse Lambda call failed (ask $asks of $MAX_ASKS)"
         sleep "$POLL"
       done
       if [ "$(jq -r '.retired // false' <<<"$answer" 2>/dev/null)" = true ]; then
@@ -100,17 +105,18 @@ wait_for_runner() {
         kill -TERM "$RUNNER_PID" 2>/dev/null
         return 1
       fi
-      if [ -n "$answer" ]; then
-        log "idle check: GitHub says runner $RUNNER_ID is busy, so waiting for its job ($answer)"
-        limit=0 # GitHub says it is busy: wait for the job
-      elif ! kill -0 "$RUNNER_PID" 2>/dev/null; then
-        continue # the runner finished while the calls were failing; the loop ends
+      if ! kill -0 "$RUNNER_PID" 2>/dev/null; then
+        continue # the runner finished meanwhile; the loop ends
       elif job_running; then
-        log "idle check: a job started while the calls were failing, so waiting for it"
-        limit=0 # a job started while the calls were failing: wait for it
+        log "idle check: a job started, so waiting for it"
+        limit=0
+      elif ((asks < MAX_ASKS)); then
+        # GitHub says it is busy (or a call failed) but no job is running here: ask again
+        # after another wait.
+        log "idle check: GitHub says runner $RUNNER_ID is busy but no job is running (${answer:-no answer}); asking again in ${waited}s"
+        start=$SECONDS
       else
-        # The Lambda failed and the runner is idle, so nothing is gained by waiting.
-        log "the reuse Lambda could not be called and the runner is idle; stopping the task"
+        log "idle check: $MAX_ASKS asks used and runner $RUNNER_ID is still not removed (${answer:-no answer}); stopping the task"
         kill -TERM "$RUNNER_PID" 2>/dev/null
         wait "$RUNNER_PID" 2>/dev/null
         return 2

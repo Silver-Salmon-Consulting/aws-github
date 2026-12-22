@@ -75,28 +75,38 @@ job_running() {
 # once GitHub has agreed to delete it. Returns 0 when the runner finished, 1 when it
 # was given up, and 2 when the Lambda could not be reached while the runner was idle.
 wait_for_runner() {
-  local limit=$1 start=$SECONDS answer try
+  local limit=$1 start=$SECONDS answer try waited=$1
+  if ((limit > 0)); then
+    log "waiting up to ${limit}s for a job for runner $RUNNER_ID"
+  else
+    log "waiting for a job for runner $RUNNER_ID (no idle limit)"
+  fi
   while kill -0 "$RUNNER_PID" 2>/dev/null; do
     if ((limit > 0 && SECONDS - start >= limit)); then
       if job_running; then
+        log "idle check at ${waited}s: a job is running, so no call to the reuse Lambda"
         limit=0 # a job is running, so the runner is not idle: no call, just wait for it
         continue
       fi
+      log "idle check at ${waited}s: no job yet, asking the reuse Lambda to remove runner $RUNNER_ID"
       for try in 1 2 3; do
         answer="$(ask "{\"action\":\"retire\",\"runner_id\":$RUNNER_ID}")" && break
         answer=""
+        log "reuse Lambda call failed (try $try of 3)"
         sleep "$POLL"
       done
       if [ "$(jq -r '.retired // false' <<<"$answer" 2>/dev/null)" = true ]; then
-        log "no job in ${limit}s; runner removed"
+        log "no job in ${waited}s; runner removed"
         kill -TERM "$RUNNER_PID" 2>/dev/null
         return 1
       fi
       if [ -n "$answer" ]; then
+        log "idle check: GitHub says runner $RUNNER_ID is busy, so waiting for its job ($answer)"
         limit=0 # GitHub says it is busy: wait for the job
       elif ! kill -0 "$RUNNER_PID" 2>/dev/null; then
         continue # the runner finished while the calls were failing; the loop ends
       elif job_running; then
+        log "idle check: a job started while the calls were failing, so waiting for it"
         limit=0 # a job started while the calls were failing: wait for it
       else
         # The Lambda failed and the runner is idle, so nothing is gained by waiting.

@@ -64,7 +64,7 @@ aws cloudformation deploy \
 #    sources are unchanged since they were built; otherwise it builds them). What goes into the images is pinned in runner-images/versions.env; the
 #    "Update runner image versions" workflow opens a pull request to raise them.
 #    For browser tests, gha-aws-fargate-runner-playwright (built from runner-images/playwright-image) has the same tags and adds
-#    Node.js and Playwright's Chromium. For jobs that send Claude a prompt,
+#    Node.js and Playwright's Chromium for the version in PLAYWRIGHT_VERSION and each version in PLAYWRIGHT_ALSO (a job needs the version its @playwright/test uses). For jobs that send Claude a prompt,
 #    gha-aws-fargate-runner-claude adds Node.js and the Claude Code CLI; the job passes
 #    ANTHROPIC_API_KEY or CLAUDE_CODE_OAUTH_TOKEN from a GitHub secret.
 #    or, with DefaultImage blank, build your own and push it (outputs: RunnerRepositoryUri):

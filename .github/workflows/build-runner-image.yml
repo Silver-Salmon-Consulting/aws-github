@@ -1,0 +1,275 @@
+name: Build runner images
+
+# Builds the images for the hosted-runners stack and publishes them to GHCR, each
+# one only when something it is made of changed:
+#   runner-gha             runner-images/ubuntu-image
+#   runner-gha-playwright  runner-images/playwright-image, on top of runner-gha
+#   runner-gha-claude      runner-images/claude-code-image, on top of runner-gha
+# A change to ubuntu-image rebuilds all three; a change to versions.env or to this
+# workflow does too. A change to one of the other two folders builds only that image,
+# on the runner-gha that is already published.
+#
+# Tags published:
+#   pull request       pr<number>, only with the label "build-image" (see below)
+#   push to main       latest and the runner version
+#   git tag such as v1.2.0, that same tag: each image gets it by being given the tag
+#                      without a build when its sources are unchanged since main built
+#                      it (see "changes" below), otherwise it is built
+# Other branch pushes build nothing. Pull requests from forks only build.
+# A pull request builds the images it changes for amd64 only, and publishes nothing,
+# until it has the label "build-image". Add the label as the last step before merging:
+# it builds and publishes them for both architectures (about 12 minutes for all three),
+# which main would do anyway.
+# Every image carries the commit it was built from (org.opencontainers.image.revision).
+# Versions come from hosted-runners/runner-images/versions.env. The weekly run
+# on main rebuilds all three with them to pick up operating system patches.
+on:
+  push:
+    branches: [main]
+    # Release tags. GitHub does not apply "paths" to tag pushes.
+    tags: ["v*"]
+    paths: &paths
+      - hosted-runners/runner-images/**
+      - hosted-runners/tests/entrypoint-test.sh
+      - .github/workflows/build-runner-image.yml
+  pull_request:
+    # "labeled" starts the full build when "build-image" is added.
+    types: [opened, synchronize, reopened, labeled]
+    paths: *paths
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: runner-image-${{ github.ref }}
+  # A newer push to a pull request replaces the build of the older one.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  # Decides which images need building. An image needs it when anything it is made of
+  # changed since the comparison point: the base of a pull request, the previous commit
+  # of main, or, for a tag, the commit the latest image was built from. The weekly run
+  # and manual runs build everything. Anything unexpected (no revision label, a commit
+  # that is not here, a failure) means "build". A tag gives the images that need no
+  # build the tag right here, in seconds.
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      ubuntu: ${{ steps.changes.outputs.ubuntu }}
+      playwright: ${{ steps.changes.outputs.playwright }}
+      claude: ${{ steps.changes.outputs.claude }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Which images need building
+        id: changes
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          set -euo pipefail
+          owner="${GITHUB_REPOSITORY_OWNER,,}"
+          dir=hosted-runners/runner-images
+          workflow=.github/workflows/build-runner-image.yml
+
+          # The revision an image was built from, empty when there is none.
+          revision_of() {
+            docker buildx imagetools inspect "ghcr.io/$owner/$1:latest" --format '{{json .Image}}' 2>/dev/null \
+              | jq -r '[.. | objects | .Labels? // empty | ."org.opencontainers.image.revision"? // empty][0] // empty' 2>/dev/null || true
+          }
+
+          # decide <output name> <image name> <paths...>
+          decide() {
+            local key="$1" name="$2"; shift 2
+            local since=""
+            if [ "$GITHUB_REF_TYPE" = tag ]; then
+              since="$(revision_of "$name")"
+            elif [ "$EVENT" = pull_request ] || [ "$EVENT" = push ]; then
+              since="$BASE_SHA"
+            fi
+            if [ -n "$since" ] && git cat-file -e "$since^{commit}" 2>/dev/null \
+               && git diff --quiet "$since" "$GITHUB_SHA" -- "$@"; then
+              echo "$key=false" >> "$GITHUB_OUTPUT"
+              echo "::notice::$name: nothing it is made of changed since ${since:0:7}"
+              if [ "$GITHUB_REF_TYPE" = tag ]; then
+                image="ghcr.io/$owner/$name"
+                digest="$(docker buildx imagetools inspect "$image:latest" --format '{{.Manifest.Digest}}')"
+                docker buildx imagetools create -t "$image:$GITHUB_REF_NAME" "$image@$digest"
+                echo "::notice::Gave $name:latest (commit ${since:0:7}) the tag $GITHUB_REF_NAME"
+              fi
+            else
+              echo "$key=true" >> "$GITHUB_OUTPUT"
+              echo "::notice::$name is built"
+            fi
+          }
+
+          decide ubuntu     runner-gha            "$dir/ubuntu-image" "$dir/versions.env" hosted-runners/tests/entrypoint-test.sh "$workflow"
+          decide playwright runner-gha-playwright "$dir/playwright-image" "$dir/ubuntu-image" "$dir/versions.env" "$workflow"
+          decide claude     runner-gha-claude     "$dir/claude-code-image" "$dir/ubuntu-image" "$dir/versions.env" "$workflow"
+
+  build:
+    needs: changes
+    # Everything builds, also when "changes" failed to decide; a tag whose images were all
+    # given the tag needs no build.
+    if: ${{ !cancelled() && (needs.changes.outputs.ubuntu != 'false' || needs.changes.outputs.playwright != 'false' || needs.changes.outputs.claude != 'false') }}
+    runs-on: ubuntu-latest
+    services:
+      registry:
+        image: registry:2
+        ports: ["5000:5000"]
+    env:
+      UBUNTU: ${{ needs.changes.outputs.ubuntu != 'false' }}
+      PLAYWRIGHT: ${{ needs.changes.outputs.playwright != 'false' }}
+      CLAUDE: ${{ needs.changes.outputs.claude != 'false' }}
+      # Forks get a read-only token, so their pull requests only build, as does
+      # a manual run on a branch other than main.
+      # Everything but a pull request builds in full; a pull request needs the label.
+      FULL: ${{ github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'build-image') }}
+      PUBLISH: ${{ (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'build-image')) && (github.event.pull_request.head.repo.full_name == github.repository || github.ref == 'refs/heads/main' || github.ref_type == 'tag') }}
+      # Without the label a pull request builds for amd64 only.
+      PLATFORMS: ${{ (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'build-image')) && 'linux/amd64,linux/arm64' || 'linux/amd64' }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Resolve image tags and versions
+        id: meta
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          versions="$(grep -E '^[A-Z_]+=' hosted-runners/runner-images/versions.env)"
+          version="$(sed -n 's/^RUNNER_VERSION=//p' <<< "$versions")"
+          printf 'build_args<<EOF\n%s\nEOF\n' "$versions" >> "$GITHUB_OUTPUT"
+          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/runner-gha"
+          if [ -n "$PR_NUMBER" ]; then
+            tags=("pr$PR_NUMBER")
+          elif [ "$GITHUB_REF_TYPE" = tag ]; then
+            tags=("$GITHUB_REF_NAME")
+          elif [ "$GITHUB_REF" = refs/heads/main ]; then
+            tags=(latest "$version")
+          else
+            tags=(manual) # built, never published
+          fi
+          {
+            echo "tags<<EOF"
+            printf "$image:%s\n" "${tags[@]}"
+            echo EOF
+            echo "playwright_tags<<EOF"
+            printf "$image-playwright:%s\n" "${tags[@]}"
+            echo EOF
+            echo "claude_tags<<EOF"
+            printf "$image-claude:%s\n" "${tags[@]}"
+            echo EOF
+          } >> "$GITHUB_OUTPUT"
+          # What playwright and claude are built on: the ubuntu image built in this run,
+          # else the published one (a tag's own, when it was just given the tag).
+          if [ "$UBUNTU" = true ]; then
+            echo "ubuntu_ref=localhost:5000/runner-gha:build" >> "$GITHUB_OUTPUT"
+          elif [ "$GITHUB_REF_TYPE" = tag ]; then
+            echo "ubuntu_ref=$image:$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
+          else
+            echo "ubuntu_ref=$image:latest" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: docker/setup-qemu-action@v3
+        if: env.FULL == 'true'
+      - uses: docker/setup-buildx-action@v3
+        with:
+          # Lets the builds reach the registry service on localhost:5000.
+          driver-opts: network=host
+
+      # Also read-only runs log in: playwright and claude may be built on a published image.
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      # Nothing is published unless the runner supervisor behaves in the image.
+      - uses: docker/build-push-action@v6
+        if: env.UBUNTU == 'true'
+        with:
+          context: hosted-runners/runner-images/ubuntu-image
+          target: ubuntu
+          platforms: linux/amd64
+          build-args: ${{ steps.meta.outputs.build_args }}
+          load: true
+          tags: runner-test
+
+      - name: Test the runner supervisor
+        if: env.UBUNTU == 'true'
+        run: |
+          # setup-buildx builds in its own container; this build must see the loaded image.
+          DOCKER_BUILDKIT=1 BUILDX_BUILDER=default bash hosted-runners/tests/entrypoint-test.sh runner-test
+
+      - name: The images wait for the label
+        if: env.FULL != 'true'
+        run: |
+          echo "::notice::Built the changed images for amd64 only. Add the label build-image, as the last step before merging, to build and publish them for both architectures."
+
+      # The playwright and claude images are built on the ubuntu image, which they find
+      # in this registry; the push to GHCR below reuses these layers.
+      - uses: docker/build-push-action@v6
+        if: env.UBUNTU == 'true'
+        with:
+          context: hosted-runners/runner-images/ubuntu-image
+          target: ubuntu
+          platforms: ${{ env.PLATFORMS }}
+          build-args: ${{ steps.meta.outputs.build_args }}
+          push: true
+          tags: localhost:5000/runner-gha:build
+
+      - uses: docker/build-push-action@v6
+        if: env.UBUNTU == 'true' && env.FULL == 'true'
+        with:
+          context: hosted-runners/runner-images/ubuntu-image
+          target: ubuntu
+          platforms: ${{ env.PLATFORMS }}
+          build-args: ${{ steps.meta.outputs.build_args }}
+          push: ${{ env.PUBLISH }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+
+      - uses: docker/build-push-action@v6
+        if: env.PLAYWRIGHT == 'true'
+        with:
+          context: hosted-runners/runner-images/playwright-image
+          platforms: ${{ env.PLATFORMS }}
+          build-args: |
+            ${{ steps.meta.outputs.build_args }}
+            UBUNTU_IMAGE=${{ steps.meta.outputs.ubuntu_ref }}
+          push: ${{ env.PUBLISH }}
+          tags: ${{ steps.meta.outputs.playwright_tags }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+
+      - uses: docker/build-push-action@v6
+        if: env.CLAUDE == 'true'
+        with:
+          context: hosted-runners/runner-images/claude-code-image
+          platforms: ${{ env.PLATFORMS }}
+          build-args: |
+            ${{ steps.meta.outputs.build_args }}
+            UBUNTU_IMAGE=${{ steps.meta.outputs.ubuntu_ref }}
+          push: ${{ env.PUBLISH }}
+          tags: ${{ steps.meta.outputs.claude_tags }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}

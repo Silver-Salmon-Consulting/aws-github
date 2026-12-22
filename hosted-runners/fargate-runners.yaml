@@ -1,0 +1,1543 @@
+AWSTemplateFormatVersion: "2010-09-09"
+
+Description: On-demand, ephemeral GitHub Actions self-hosted runners on AWS Fargate.
+
+# ---------------------------------------------------------------------------
+# Metadata
+# ---------------------------------------------------------------------------
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label:
+          default: GitHub
+        Parameters:
+          - GitHubOrg
+          - GitHubRepo
+          - GitHubPat
+          - GitHubAppId
+          - GitHubAppInstallationId
+          - GitHubAppPrivateKey
+          - RunnerGroupId
+      - Label:
+          default: Default runner (more runners come from base-runner.yaml stacks)
+        Parameters:
+          - DefaultLabel
+          - DefaultImage
+          - DefaultCpu
+          - DefaultMemory
+          - CpuArchitecture
+          - EphemeralStorageGiB
+          - UseFargateSpot
+          - MaxRunnerSeconds
+          - RunnerManagedPolicyArn
+      - Label:
+          default: Scaling
+        Parameters:
+          - MaxRunners
+          - IdleLimit
+      - Label:
+          default: Network
+        Parameters:
+          - VpcCidr
+          - NatMode
+          - CreateInterfaceEndpoints
+      - Label:
+          default: Logging and alarms
+        Parameters:
+          - LogRetentionDays
+          - ContainerInsights
+          - AlarmEmail
+    ParameterLabels:
+      GitHubOrg:
+        default: GitHub organization (or user)
+      GitHubRepo:
+        default: GitHub repository (blank = organization-level runners)
+      GitHubPat:
+        default: GitHub personal access token (blank when a GitHub App is used)
+      GitHubAppId:
+        default: GitHub App ID (blank = use the token)
+      GitHubAppInstallationId:
+        default: GitHub App installation ID
+      GitHubAppPrivateKey:
+        default: GitHub App private key (PEM, or the file in base64)
+      AlarmEmail:
+        default: Email for the scale-up alarm (blank = no alarm)
+      RunnerGroupId:
+        default: Runner group ID
+      DefaultLabel:
+        default: Label (runs-on) of the default runner
+      DefaultImage:
+        default: Base runner image (blank = use the stack's ECR repository)
+      UseFargateSpot:
+        default: Use Fargate Spot
+      MaxRunners:
+        default: Maximum concurrent runners
+      IdleLimit:
+        default: Keep reusable runners waiting for (seconds, 0 = off)
+      NatMode:
+        default: Outbound internet for runners
+      CreateInterfaceEndpoints:
+        default: Create ECR / CloudWatch Logs interface endpoints
+
+# ---------------------------------------------------------------------------
+# Parameters
+# ---------------------------------------------------------------------------
+Parameters:
+  GitHubOrg:
+    Type: String
+    Description: GitHub organization or user that owns the repository.
+    AllowedPattern: "^[A-Za-z0-9][A-Za-z0-9-]*$"
+    ConstraintDescription: Must be a valid GitHub organization or user name.
+
+  GitHubRepo:
+    Type: String
+    Default: ""
+    Description: >-
+      Repository name (without the owner). Leave blank to register
+      organization-level runners, which requires GitHubOrg to be an organization
+      and serves every repository the runner group allows.
+    AllowedPattern: "^[A-Za-z0-9._-]*$"
+
+  GitHubPat:
+    Type: String
+    NoEcho: true
+    Default: ""
+    Description: >-
+      Token used by the scale-up and reuse Lambdas to read job status and create JIT
+      runners; stored in Secrets Manager and never given to the runner. Fine-grained
+      PAT - repository runners need "Administration: write" and "Actions: read";
+      organization runners need "Self-hosted runners: write" (org) and "Actions:
+      read". Classic PAT - "repo" (repository) or "admin:org" + "repo" (org).
+      A personal token shares its API rate limit (5,000 an hour) with everything
+      else its owner does, and jobs wait for a runner when it runs out: prefer a
+      GitHub App (GitHubAppId and below), which has a limit of its own. Leave blank
+      when the app is used.
+
+  GitHubAppId:
+    Type: String
+    Default: ""
+    AllowedPattern: "^[0-9]*$"
+    Description: >-
+      Numeric ID of a GitHub App to use instead of GitHubPat. The app needs, on
+      the installation: Actions read; for organization runners the organization
+      permission "Self-hosted runners" read and write; for repository runners the
+      repository permission "Administration" read and write. Install it on every
+      repository the runners serve.
+
+  GitHubAppInstallationId:
+    Type: String
+    Default: ""
+    AllowedPattern: "^[0-9]*$"
+    Description: ID of the app's installation on GitHubOrg (the number in the installation's settings URL).
+
+  GitHubAppPrivateKey:
+    Type: String
+    NoEcho: true
+    Default: ""
+    Description: >-
+      The app's private key: the contents of the .pem file GitHub gives out, or
+      that file in base64 (easier to pass as a parameter). Stored in Secrets
+      Manager and never given to the runner.
+
+  RunnerGroupId:
+    Type: Number
+    Default: 1
+    MinValue: 1
+    Description: >-
+      Runner group the runners join. 1 is the "Default" group; for repository
+      runners always leave this at 1.
+
+  DefaultLabel:
+    Type: String
+    Default: gha-default
+    AllowedPattern: "^[a-z0-9][a-z0-9_-]{0,62}$"
+    ConstraintDescription: Lower case letters, digits, "-" and "_"; at most 63 characters.
+    Description: >-
+      The runs-on label of the default runner this stack installs. It is the
+      same kind of runner a base-runner.yaml stack makes (size and image set
+      by the parameters below), so a project can use it as it is. Only a job that
+      names this label, or the label of another runner, gets a runner.
+
+  DefaultImage:
+    Type: String
+    Default: ""
+    Description: >-
+      Full image URI of the base runner image (see runner-images/ubuntu-image/Dockerfile), the
+      default for the default runner and for runner stacks that leave their image
+      blank. Leave blank to use <stack ECR repository>:latest, which you must push
+      before the first job runs (the repository URI is in the stack outputs).
+
+  DefaultCpu:
+    Type: String
+    Default: "2048"
+    AllowedValues: ["256", "512", "1024", "2048", "4096", "8192", "16384"]
+    Description: Fargate CPU units of the default runner.
+
+  DefaultMemory:
+    Type: Number
+    Default: 8192
+    MinValue: 512
+    MaxValue: 122880
+    Description: Memory in MiB of the default runner. Fargate allows only some combinations with DefaultCpu.
+
+  CpuArchitecture:
+    Type: String
+    Default: X86_64
+    AllowedValues: [X86_64, ARM64]
+    Description: >-
+      CPU architecture of the default runner; it must match its image. Runner
+      stacks choose their own.
+
+  EphemeralStorageGiB:
+    Type: Number
+    Default: 30
+    MinValue: 21
+    MaxValue: 200
+    Description: Task ephemeral storage in GiB (work directory, checkouts, caches) of the default runner.
+
+  UseFargateSpot:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      Run the default runner on Fargate Spot for up to ~70% savings. Spot tasks
+      can be interrupted with a 2 minute warning, which fails the running job
+      (re-run it).
+
+  MaxRunnerSeconds:
+    Type: Number
+    Default: 21600
+    MinValue: 300
+    Description: >-
+      Hard time limit per task of the default runner. Also reaps runners that
+      never receive a job. Set higher than your longest job.
+
+  RunnerManagedPolicyArn:
+    Type: String
+    Default: ""
+    Description: >-
+      Optional IAM managed policy ARN attached to the shared task role, i.e. the
+      AWS permissions your workflow jobs get (the role has none by default). The
+      default runner and every runner stack that does not name a role of its own
+      use this role.
+
+  IdleLimit:
+    Type: Number
+    Default: 0
+    MinValue: 0
+    MaxValue: 900
+    Description: >-
+      Seconds a reused runner waits for another job before it stops. 0 = every
+      task runs one job and reuse is off for all runners. Otherwise a task of a
+      runner with reuse on cleans up after its job and waits this long for
+      another, and any runner that never gets a job is removed. A runner stack
+      can set its own wait; this value is the default for the rest. Needs an
+      image from the same release as this template. Only for trusted workflows.
+
+  MaxRunners:
+    Type: Number
+    Default: 10
+    MinValue: 1
+    Description: >-
+      Upper bound on concurrent runner tasks. Excess jobs wait in SQS (up to
+      about an hour) until a slot frees up.
+
+  VpcCidr:
+    Type: String
+    Default: 10.42.0.0/16
+    AllowedPattern: "^(\\d{1,3}\\.){3}\\d{1,3}/(1[6-9]|2[0-4])$"
+    Description: CIDR for the new VPC (/16 to /24). Split into two public and two private subnets.
+
+  NatMode:
+    Type: String
+    Default: SingleNat
+    AllowedValues: [SingleNat, PublicIp]
+    Description: >-
+      How runners reach github.com. SingleNat runs tasks in private subnets
+      behind one NAT gateway (about $32/month while the stack exists, even when
+      idle). PublicIp runs tasks in public subnets with a public IP and no NAT
+      (no idle cost); the security group still has no inbound rules.
+
+  CreateInterfaceEndpoints:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      Add ECR and CloudWatch Logs interface endpoints to keep image pulls and
+      logs off the NAT gateway. They bill hourly per AZ, so only worth it for
+      heavy image traffic. The S3 gateway endpoint is always created (free).
+
+  LogRetentionDays:
+    Type: Number
+    Default: 30
+    AllowedValues: [1, 3, 5, 7, 14, 30, 60, 90, 180, 365]
+    Description: CloudWatch Logs retention for the Lambdas and runner tasks.
+
+  ContainerInsights:
+    Type: String
+    Default: "enabled"
+    AllowedValues: ["disabled", "enabled", "enhanced"]
+    Description: >-
+      ECS Container Insights on the runner cluster (CPU, memory, task counts).
+      Billed as CloudWatch custom metrics and logs; "enhanced" adds
+      per-task and per-container detail.
+
+  AlarmEmail:
+    Type: String
+    Default: ""
+    AllowedPattern: '^$|^[^@ ]+@[^@ ]+$'
+    Description: >-
+      Email address to tell when the scale-up Lambda fails (it then cannot start
+      runners, so jobs wait). Blank = no alarm. The address must confirm the
+      subscription from the email AWS sends. About $0.10 a month for the alarm.
+
+# ---------------------------------------------------------------------------
+# Rules
+# ---------------------------------------------------------------------------
+Rules:
+  HasCredential:
+    Assertions:
+      - Assert: !Not [!And [!Equals [!Ref GitHubPat, ""], !Equals [!Ref GitHubAppPrivateKey, ""]]]
+        AssertDescription: Give GitHubPat, or the GitHub App settings (GitHubAppId, GitHubAppInstallationId and GitHubAppPrivateKey).
+  AppSettingsComplete:
+    RuleCondition: !Not [!Equals [!Ref GitHubAppPrivateKey, ""]]
+    Assertions:
+      - Assert: !And [!Not [!Equals [!Ref GitHubAppId, ""]], !Not [!Equals [!Ref GitHubAppInstallationId, ""]]]
+        AssertDescription: A GitHub App private key needs GitHubAppId and GitHubAppInstallationId too.
+
+# ---------------------------------------------------------------------------
+# Conditions
+# ---------------------------------------------------------------------------
+Conditions:
+  UseDefaultImage: !Equals [!Ref DefaultImage, ""]
+  IsArm: !Equals [!Ref CpuArchitecture, ARM64]
+  UseSpot: !Equals [!Ref UseFargateSpot, "true"]
+  UseNat: !Equals [!Ref NatMode, SingleNat]
+  UseEndpoints: !Equals [!Ref CreateInterfaceEndpoints, "true"]
+  HasRunnerPolicy: !Not [!Equals [!Ref RunnerManagedPolicyArn, ""]]
+  ReuseEnabled: !Not [!Equals [!Ref IdleLimit, "0"]]
+  UseApp: !Not [!Equals [!Ref GitHubAppPrivateKey, ""]]
+  HasAlarmEmail: !Not [!Equals [!Ref AlarmEmail, ""]]
+
+Resources:
+  # =========================================================================
+  # Secrets
+  # =========================================================================
+  WebhookSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Description: HMAC secret to enter as the GitHub webhook "Secret".
+      GenerateSecretString:
+        PasswordLength: 48
+        ExcludePunctuation: true
+
+  PatSecret:
+    Type: AWS::SecretsManager::Secret
+    Metadata:
+      # With the parameter defaults the secret is the (blank) GitHubPat, which cfn-lint reads
+      # as too short. A stack with neither a token nor an app is refused by Rules.
+      cfn-lint:
+        config:
+          ignore_checks: [W1030]
+    Properties:
+      Description: GitHub token used by the scale-up and reuse Lambdas, or the private key of the GitHub App they use.
+      SecretString: !If [UseApp, !Ref GitHubAppPrivateKey, !Ref GitHubPat]
+
+  # =========================================================================
+  # Network
+  # =========================================================================
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: !Ref VpcCidr
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - { Key: Name, Value: !Sub "${AWS::StackName}" }
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+
+  InternetGatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref Vpc
+      InternetGatewayId: !Ref InternetGateway
+
+  PublicSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      CidrBlock: !Select [0, !Cidr [!Ref VpcCidr, 4, 6]]
+      Tags:
+        - { Key: Name, Value: !Sub "${AWS::StackName}-public-a" }
+
+  PublicSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      CidrBlock: !Select [1, !Cidr [!Ref VpcCidr, 4, 6]]
+      Tags:
+        - { Key: Name, Value: !Sub "${AWS::StackName}-public-b" }
+
+  PrivateSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      CidrBlock: !Select [2, !Cidr [!Ref VpcCidr, 4, 6]]
+      Tags:
+        - { Key: Name, Value: !Sub "${AWS::StackName}-private-a" }
+
+  PrivateSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      CidrBlock: !Select [3, !Cidr [!Ref VpcCidr, 4, 6]]
+      Tags:
+        - { Key: Name, Value: !Sub "${AWS::StackName}-private-b" }
+
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+
+  PublicDefaultRoute:
+    Type: AWS::EC2::Route
+    DependsOn: InternetGatewayAttachment
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  PublicSubnetARouteAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnetA
+      RouteTableId: !Ref PublicRouteTable
+
+  PublicSubnetBRouteAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnetB
+      RouteTableId: !Ref PublicRouteTable
+
+  NatEip:
+    Type: AWS::EC2::EIP
+    Condition: UseNat
+    DependsOn: InternetGatewayAttachment
+    Properties:
+      Domain: vpc
+
+  NatGateway:
+    Type: AWS::EC2::NatGateway
+    Condition: UseNat
+    Properties:
+      AllocationId: !GetAtt NatEip.AllocationId
+      SubnetId: !Ref PublicSubnetA
+
+  PrivateRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+
+  PrivateDefaultRoute:
+    Type: AWS::EC2::Route
+    Condition: UseNat
+    Properties:
+      RouteTableId: !Ref PrivateRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      NatGatewayId: !Ref NatGateway
+
+  PrivateSubnetARouteAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateSubnetA
+      RouteTableId: !Ref PrivateRouteTable
+
+  PrivateSubnetBRouteAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateSubnetB
+      RouteTableId: !Ref PrivateRouteTable
+
+  S3GatewayEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref Vpc
+      VpcEndpointType: Gateway
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.s3"
+      RouteTableIds:
+        - !Ref PrivateRouteTable
+        - !Ref PublicRouteTable
+
+  RunnerSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Runner tasks - no inbound, all outbound.
+      VpcId: !Ref Vpc
+
+  EndpointSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Condition: UseEndpoints
+    Properties:
+      GroupDescription: Interface endpoints - HTTPS from runner tasks.
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          SourceSecurityGroupId: !Ref RunnerSecurityGroup
+
+  EcrApiEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: UseEndpoints
+    Properties:
+      VpcId: !Ref Vpc
+      VpcEndpointType: Interface
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.ecr.api"
+      PrivateDnsEnabled: true
+      SubnetIds: [!Ref PrivateSubnetA, !Ref PrivateSubnetB]
+      SecurityGroupIds: [!Ref EndpointSecurityGroup]
+
+  EcrDkrEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: UseEndpoints
+    Properties:
+      VpcId: !Ref Vpc
+      VpcEndpointType: Interface
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.ecr.dkr"
+      PrivateDnsEnabled: true
+      SubnetIds: [!Ref PrivateSubnetA, !Ref PrivateSubnetB]
+      SecurityGroupIds: [!Ref EndpointSecurityGroup]
+
+  LogsEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: UseEndpoints
+    Properties:
+      VpcId: !Ref Vpc
+      VpcEndpointType: Interface
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.logs"
+      PrivateDnsEnabled: true
+      SubnetIds: [!Ref PrivateSubnetA, !Ref PrivateSubnetB]
+      SecurityGroupIds: [!Ref EndpointSecurityGroup]
+
+  # =========================================================================
+  # Queue
+  # =========================================================================
+  JobDeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      MessageRetentionPeriod: 1209600
+      SqsManagedSseEnabled: true
+
+  JobQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      SqsManagedSseEnabled: true
+      VisibilityTimeout: 60
+      MessageRetentionPeriod: 3600
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt JobDeadLetterQueue.Arn
+        maxReceiveCount: 360
+
+  # Raw webhook deliveries, written by API Gateway with no Lambda in between so
+  # a burst of events is buffered, not rejected, whatever the account's Lambda
+  # concurrency limit is.
+  IngressQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      SqsManagedSseEnabled: true
+      VisibilityTimeout: 60
+      MessageRetentionPeriod: 86400
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt JobDeadLetterQueue.Arn
+        maxReceiveCount: 20
+
+  # =========================================================================
+  # Container registry, cluster, task
+  # =========================================================================
+  RunnerRepository:
+    Type: AWS::ECR::Repository
+    Condition: UseDefaultImage
+    Properties:
+      EmptyOnDelete: true
+      ImageScanningConfiguration:
+        ScanOnPush: true
+      LifecyclePolicy:
+        LifecyclePolicyText: >-
+          {"rules":[{"rulePriority":1,"description":"Keep last 5 images",
+          "selection":{"tagStatus":"any","countType":"imageCountMoreThan","countNumber":5},
+          "action":{"type":"expire"}}]}
+
+  Cluster:
+    Type: AWS::ECS::Cluster
+    Properties:
+      ClusterSettings:
+        - Name: containerInsights
+          Value: !Ref ContainerInsights
+
+  ClusterCapacityProviders:
+    Type: AWS::ECS::ClusterCapacityProviderAssociations
+    Properties:
+      Cluster: !Ref Cluster
+      CapacityProviders: [FARGATE, FARGATE_SPOT]
+      DefaultCapacityProviderStrategy:
+        - CapacityProvider: !If [UseSpot, FARGATE_SPOT, FARGATE]
+          Weight: 1
+
+  RunnerLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/ecs/${AWS::StackName}-runner"
+      RetentionInDays: !Ref LogRetentionDays
+
+  TaskExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ecs-tasks.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
+
+  # What the workflow job itself can do in AWS. No permissions by default.
+  TaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ecs-tasks.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns: !If [HasRunnerPolicy, [!Ref RunnerManagedPolicyArn], !Ref "AWS::NoValue"]
+      # The runner supervisor asks the reuse Lambda for registrations. Job steps
+      # share this role, so that Lambda checks every request.
+      Policies: !If
+        - ReuseEnabled
+        - - PolicyName: reuse
+            PolicyDocument:
+              Version: "2012-10-17"
+              Statement:
+                - Effect: Allow
+                  Action: lambda:InvokeFunction
+                  Resource: !GetAtt ReuseFunction.Arn
+        - !Ref AWS::NoValue
+
+  # The default runner: the task definition a base-runner.yaml stack would make,
+  # from the base image. Other runners come from those stacks.
+  TaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Sub "${AWS::StackName}-runner-${DefaultLabel}"
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      Cpu: !Ref DefaultCpu
+      Memory: !Ref DefaultMemory
+      EphemeralStorage:
+        SizeInGiB: !Ref EphemeralStorageGiB
+      RuntimePlatform:
+        OperatingSystemFamily: LINUX
+        CpuArchitecture: !Ref CpuArchitecture
+      ExecutionRoleArn: !GetAtt TaskExecutionRole.Arn
+      TaskRoleArn: !GetAtt TaskRole.Arn
+      ContainerDefinitions:
+        - Name: runner
+          Image: !If [UseDefaultImage, !Sub "${RunnerRepository.RepositoryUri}:latest", !Ref DefaultImage]
+          Essential: true
+          StopTimeout: 120
+          Environment:
+            - Name: RUNNER_MAX_SECONDS
+              Value: !Ref MaxRunnerSeconds
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref RunnerLogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: !Ref DefaultLabel
+
+  # =========================================================================
+  # What runner stacks read (SSM Parameter Store, under RunnerSsmPrefix)
+  #   <prefix>/infra/*          where a runner's task definition runs
+  #   <prefix>/runner/<label>   one JSON value per runner, read by the Lambdas
+  # =========================================================================
+  InfraExecutionRoleParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub "/gha-runner/${AWS::StackName}/infra/execution-role-arn"
+      Type: String
+      Value: !GetAtt TaskExecutionRole.Arn
+
+  InfraTaskRoleParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub "/gha-runner/${AWS::StackName}/infra/task-role-arn"
+      Type: String
+      Value: !GetAtt TaskRole.Arn
+
+  InfraLogGroupParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub "/gha-runner/${AWS::StackName}/infra/log-group"
+      Type: String
+      Value: !Ref RunnerLogGroup
+
+  InfraDefaultImageParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub "/gha-runner/${AWS::StackName}/infra/default-image"
+      Type: String
+      Value: !If [UseDefaultImage, !Sub "${RunnerRepository.RepositoryUri}:latest", !Ref DefaultImage]
+
+  # Runner stacks name their task definition families with this, and scale-up may
+  # only run task definitions that start with it.
+  InfraFamilyPrefixParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub "/gha-runner/${AWS::StackName}/infra/family-prefix"
+      Type: String
+      Value: !Sub "${AWS::StackName}-runner-"
+
+  DefaultRunnerParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub "/gha-runner/${AWS::StackName}/runner/${DefaultLabel}"
+      Type: String
+      Description: The default runner of the hosted-runners stack.
+      Value: !Sub
+        - '{"label":"${DefaultLabel}","taskDefinition":"${TaskDefinition}","arch":"${Arch}","spot":${UseFargateSpot},"reuse":false}'
+        # The label GitHub gives the architecture.
+        - Arch: !If [IsArm, arm64, x64]
+
+  # =========================================================================
+  # Webhook (API Gateway -> SQS ingress queue -> Lambda -> SQS job queue)
+  # =========================================================================
+  WebhookLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-webhook"
+      RetentionInDays: !Ref LogRetentionDays
+
+  WebhookRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: webhook
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: logs:CreateLogStream
+                Resource: !GetAtt WebhookLogGroup.Arn
+              - Effect: Allow
+                Action: logs:PutLogEvents
+                Resource: !Sub "${WebhookLogGroup.Arn}:*"
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref WebhookSecret
+              - Effect: Allow
+                Action: sqs:SendMessage
+                Resource: !GetAtt JobQueue.Arn
+              - Effect: Allow
+                Action:
+                  - sqs:ReceiveMessage
+                  - sqs:DeleteMessage
+                  - sqs:GetQueueAttributes
+                Resource: !GetAtt IngressQueue.Arn
+              - Effect: Allow
+                Action: ssm:GetParametersByPath
+                Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/gha-runner/${AWS::StackName}/runner*"
+
+  WebhookFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      Description: Reads webhook deliveries from the ingress queue, validates them and enqueues queued jobs.
+      Runtime: python3.13
+      Architectures: [arm64]
+      Handler: index.handler
+      Timeout: 10
+      MemorySize: 128
+      Role: !GetAtt WebhookRole.Arn
+      LoggingConfig:
+        LogGroup: !Ref WebhookLogGroup
+      Environment:
+        Variables:
+          WEBHOOK_SECRET_ARN: !Ref WebhookSecret
+          QUEUE_URL: !Ref JobQueue
+          OWNER: !Ref GitHubOrg
+          REPO: !Ref GitHubRepo
+          RUNNER_PREFIX: !Sub "/gha-runner/${AWS::StackName}"
+      Code:
+        ZipFile: |
+          import hashlib, hmac, json, os, time, boto3
+          E = os.environ
+          sm, sqs, ssm = boto3.client("secretsmanager"), boto3.client("sqs"), boto3.client("ssm")
+          KEY = None
+          CACHE = [0, {}]
+          def runners():
+              """Runners by label, read from SSM and kept for a minute. Bad entries are logged and left out."""
+              if time.time() - CACHE[0] < 60:
+                  return CACHE[1]
+              good = {}
+              for page in ssm.get_paginator("get_parameters_by_path").paginate(Path=E["RUNNER_PREFIX"] + "/runner"):
+                  for p in page["Parameters"]:
+                      try:
+                          f = json.loads(p["Value"])
+                          assert f["label"] and f["taskDefinition"] and f["arch"] in ("arm64", "x64")
+                          good[str(f["label"]).lower()] = f
+                      except (ValueError, KeyError, TypeError, AssertionError):
+                          print("ignoring runner parameter", p["Name"])
+              CACHE[:] = [time.time(), good]
+              return good
+
+          BASE = {"self-hosted", "linux", "arm64", "x64"}
+
+          def ours(labels):
+              named = labels & set(runners())
+              return len(named) == 1 and labels <= BASE | named
+
+          def out(msg):
+              print(msg)
+
+          def handle(rec):
+              global KEY
+              KEY = KEY or sm.get_secret_value(SecretId=E["WEBHOOK_SECRET_ARN"])["SecretString"].encode()
+              a = rec.get("messageAttributes") or {}
+              # API Gateway prefixes both values so they are never empty.
+              sig = (a.get("signature") or {}).get("stringValue", "")[4:]
+              event = (a.get("event") or {}).get("stringValue", "")[3:]
+              raw = rec["body"].encode()
+              want = "sha256=" + hmac.new(KEY, raw, hashlib.sha256).hexdigest()
+              if not hmac.compare_digest(sig, want):
+                  return out("dropped: bad signature")
+              if event != "workflow_job":
+                  return out("ignored event " + event)
+              p = json.loads(raw)
+              if p.get("action") != "queued":
+                  return out("ignored action " + str(p.get("action")))
+              job, repo = p["workflow_job"], p["repository"]["full_name"]
+              want_repo = E["OWNER"] + "/" + E["REPO"] if E["REPO"] else E["OWNER"] + "/"
+              if not repo.lower().startswith(want_repo.lower()) or (E["REPO"] and repo.lower() != want_repo.lower()):
+                  return out("ignored repo " + repo)
+              labels = {x.lower() for x in job.get("labels", [])}
+              if not ours(labels):
+                  return out("ignored job %s in %s: labels %s do not match one runner" % (job["id"], repo, sorted(labels)))
+              sqs.send_message(QueueUrl=E["QUEUE_URL"], MessageBody=json.dumps({"job_id": job["id"], "repo": repo}))
+              out("queued job %s" % job["id"])
+
+          def handler(event, context):
+              failed = []
+              for rec in event["Records"]:
+                  try:
+                      handle(rec)
+                  except Exception as e:
+                      print("error", rec["messageId"], repr(e))
+                      failed.append({"itemIdentifier": rec["messageId"]})
+              return {"batchItemFailures": failed}
+
+  # Reads the ingress queue at a bounded rate (2 concurrent runs at most), which
+  # leaves the rest of the account's Lambda concurrency to scale-up.
+  WebhookEventSourceMapping:
+    Type: AWS::Lambda::EventSourceMapping
+    Properties:
+      FunctionName: !Ref WebhookFunction
+      EventSourceArn: !GetAtt IngressQueue.Arn
+      BatchSize: 10
+      FunctionResponseTypes: [ReportBatchItemFailures]
+      ScalingConfig:
+        MaximumConcurrency: 2
+      Enabled: true
+
+  # API Gateway writes each delivery to the ingress queue itself (no Lambda).
+  # The signature and event type travel as message attributes; the body is
+  # unchanged so the HMAC can be checked later. Each value gets a prefix because
+  # SQS rejects empty attribute values.
+  ApiToSqsRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: apigateway.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: send-to-ingress-queue
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: sqs:SendMessage
+                Resource: !GetAtt IngressQueue.Arn
+
+  WebhookRestApi:
+    Type: AWS::ApiGateway::RestApi
+    Properties:
+      Name: !Sub "${AWS::StackName}-webhook"
+      Description: Receives GitHub workflow_job webhooks and writes them to SQS.
+      EndpointConfiguration:
+        Types: [REGIONAL]
+
+  WebhookResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref WebhookRestApi
+      ParentId: !GetAtt WebhookRestApi.RootResourceId
+      PathPart: webhook
+
+  WebhookMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref WebhookRestApi
+      ResourceId: !Ref WebhookResource
+      HttpMethod: POST
+      AuthorizationType: NONE
+      MethodResponses:
+        - StatusCode: "202"
+        - StatusCode: "500"
+      Integration:
+        Type: AWS
+        IntegrationHttpMethod: POST
+        Uri: !Sub "arn:${AWS::Partition}:apigateway:${AWS::Region}:sqs:path/${AWS::AccountId}/${IngressQueue.QueueName}"
+        Credentials: !GetAtt ApiToSqsRole.Arn
+        PassthroughBehavior: NEVER
+        RequestParameters:
+          integration.request.header.Content-Type: "'application/x-www-form-urlencoded'"
+        RequestTemplates:
+          application/json: |-
+            #set($sig = "sig:$input.params('X-Hub-Signature-256')")
+            #set($event = "ev:$input.params('X-GitHub-Event')")
+            Action=SendMessage&MessageBody=$util.urlEncode($input.body)&MessageAttribute.1.Name=signature&MessageAttribute.1.Value.DataType=String&MessageAttribute.1.Value.StringValue=$util.urlEncode($sig)&MessageAttribute.2.Name=event&MessageAttribute.2.Value.DataType=String&MessageAttribute.2.Value.StringValue=$util.urlEncode($event)
+        IntegrationResponses:
+          - StatusCode: "202"
+            SelectionPattern: "2\\d{2}"
+            ResponseTemplates:
+              application/json: '{"status":"queued"}'
+          - StatusCode: "500"
+            ResponseTemplates:
+              application/json: '{"status":"error"}'
+
+  WebhookDeployment:
+    Type: AWS::ApiGateway::Deployment
+    DependsOn: WebhookMethod
+    Properties:
+      RestApiId: !Ref WebhookRestApi
+
+  WebhookApiStage:
+    Type: AWS::ApiGateway::Stage
+    Properties:
+      RestApiId: !Ref WebhookRestApi
+      DeploymentId: !Ref WebhookDeployment
+      StageName: prod
+      MethodSettings:
+        - HttpMethod: "*"
+          ResourcePath: "/*"
+          ThrottlingBurstLimit: 500
+          ThrottlingRateLimit: 100
+
+  # =========================================================================
+  # Reuse handler (runner supervisor -> Lambda), only with IdleLimit
+  # =========================================================================
+  ReuseLogGroup:
+    Type: AWS::Logs::LogGroup
+    Condition: ReuseEnabled
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-reuse"
+      RetentionInDays: !Ref LogRetentionDays
+
+  ReuseRole:
+    Type: AWS::IAM::Role
+    Condition: ReuseEnabled
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: reuse
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: logs:CreateLogStream
+                Resource: !GetAtt ReuseLogGroup.Arn
+              - Effect: Allow
+                Action: logs:PutLogEvents
+                Resource: !Sub "${ReuseLogGroup.Arn}:*"
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref PatSecret
+              - Effect: Allow
+                Action: ssm:GetParametersByPath
+                Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/gha-runner/${AWS::StackName}/runner*"
+
+  ReuseFunction:
+    Type: AWS::Lambda::Function
+    Condition: ReuseEnabled
+    Properties:
+      Description: Removes idle runners and registers the next runner for a reused task.
+      Runtime: python3.13
+      Architectures: [arm64]
+      Handler: index.handler
+      Timeout: 30
+      MemorySize: 128
+      Role: !GetAtt ReuseRole.Arn
+      LoggingConfig:
+        LogGroup: !Ref ReuseLogGroup
+      Environment:
+        Variables:
+          PAT_SECRET_ARN: !Ref PatSecret
+          APP_ID: !Ref GitHubAppId
+          INSTALLATION_ID: !Ref GitHubAppInstallationId
+          OWNER: !Ref GitHubOrg
+          REPO: !Ref GitHubRepo
+          RUNNER_GROUP_ID: !Ref RunnerGroupId
+          RUNNER_PREFIX: !Sub "/gha-runner/${AWS::StackName}"
+      Code:
+        ZipFile: |
+          import base64, calendar, hashlib, json, os, re, time, urllib.error, urllib.request, boto3
+          E = os.environ
+          sm, ssm = boto3.client("secretsmanager"), boto3.client("ssm")
+          SECRET = TOKEN = None
+          EXPIRES = 0
+          SHA256 = bytes.fromhex("3031300d060960864801650304020105000420")  # DigestInfo prefix for SHA-256
+
+          def b64u(data):
+              return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+
+          def der(data, i=0):
+              """One DER element: its content, and where the next element starts."""
+              n, i = data[i + 1], i + 2
+              if n & 0x80:
+                  size = n & 0x7F
+                  n, i = int.from_bytes(data[i:i + size], "big"), i + size
+              return data[i:i + n], i + n
+
+          def der_items(data):
+              body, _ = der(data)
+              items, i = [], 0
+              while i < len(body):
+                  item, i = der(body, i)
+                  items.append(item)
+              return items
+
+          def rsa_key(text):
+              """(modulus, private exponent) from a PEM private key, PKCS#1 or PKCS#8, or from that file in base64."""
+              text = text.strip().replace("\\n", "\n")
+              if "BEGIN" not in text:
+                  text = base64.b64decode(text).decode()
+              lines = [l.strip() for l in text.splitlines() if l.strip() and not l.startswith("-----")]
+              items = der_items(base64.b64decode("".join(lines)))
+              if len(items) < 9:  # PKCS#8 wraps the PKCS#1 key: version, algorithm, key
+                  items = der_items(items[2])
+              return int.from_bytes(items[1], "big"), int.from_bytes(items[3], "big")
+
+          def app_jwt(key_text):
+              """The GitHub App's JWT, signed RS256 with its private key. Valid ten minutes."""
+              n, d = rsa_key(key_text)
+              now = int(time.time())
+              claims = {"iat": now - 60, "exp": now + 540, "iss": int(E["APP_ID"])}
+              message = b64u(b'{"alg":"RS256","typ":"JWT"}') + "." + b64u(json.dumps(claims).encode())
+              k = (n.bit_length() + 7) // 8
+              tail = SHA256 + hashlib.sha256(message.encode()).digest()
+              padded = b"\x00\x01" + b"\xff" * (k - len(tail) - 3) + b"\x00" + tail
+              return message + "." + b64u(pow(int.from_bytes(padded, "big"), d, n).to_bytes(k, "big"))
+
+          def bearer():
+              """The token for GitHub: the PAT, or an installation token made from the app's key (good for an hour)."""
+              global SECRET, TOKEN, EXPIRES
+              SECRET = SECRET or sm.get_secret_value(SecretId=E["PAT_SECRET_ARN"])["SecretString"]
+              if not E["APP_ID"]:
+                  return SECRET
+              if not TOKEN or time.time() > EXPIRES - 300:
+                  req = urllib.request.Request(
+                      "https://api.github.com/app/installations/%s/access_tokens" % E["INSTALLATION_ID"], method="POST", data=b"{}",
+                      headers={"Authorization": "Bearer " + app_jwt(SECRET), "User-Agent": "fargate-runner",
+                               "Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"})
+                  try:
+                      with urllib.request.urlopen(req, timeout=10) as r:
+                          got = json.loads(r.read())
+                  except urllib.error.HTTPError as e:
+                      raise RuntimeError("GitHub token for app %s -> %s %s" % (E["APP_ID"], e.code, e.read()[:300]))
+                  TOKEN = got["token"]
+                  EXPIRES = calendar.timegm(time.strptime(got["expires_at"], "%Y-%m-%dT%H:%M:%SZ"))
+              return TOKEN
+          CACHE = [0, {}]
+
+          def reusable():
+              """Runners with reuse on, by label, read from SSM and kept for a minute."""
+              if time.time() - CACHE[0] < 60:
+                  return CACHE[1]
+              good = {}
+              for page in ssm.get_paginator("get_parameters_by_path").paginate(Path=E["RUNNER_PREFIX"] + "/runner"):
+                  for p in page["Parameters"]:
+                      try:
+                          f = json.loads(p["Value"])
+                          if f["reuse"] is True and f["arch"] in ("arm64", "x64"):
+                              good[str(f["label"]).lower()] = f
+                      except (ValueError, KeyError, TypeError):
+                          print("ignoring runner parameter", p["Name"])
+              CACHE[:] = [time.time(), good]
+              return good
+
+          def gh(method, path, body=None, ok=(), fresh=False):
+              auth = bearer()
+              req = urllib.request.Request(
+                  "https://api.github.com" + path, method=method,
+                  data=json.dumps(body).encode() if body else None,
+                  headers={"Authorization": "Bearer " + auth, "User-Agent": "fargate-runner",
+                           "Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"})
+              try:
+                  with urllib.request.urlopen(req, timeout=10) as r:
+                      data = r.read()
+                      return json.loads(data) if data else None
+              except urllib.error.HTTPError as e:
+                  if e.code == 401:
+                      PAT = None  # the token may have been rotated: read it again
+                      if not fresh:
+                          return gh(method, path, body, ok, fresh=True)
+                  if e.code in ok:
+                      return None
+                  raise RuntimeError("GitHub %s %s -> %s %s" % (method, path, e.code, e.read()[:300]))
+
+          def handler(event, context):
+              base = "/repos/%s/%s" % (E["OWNER"], E["REPO"]) if E["REPO"] else "/orgs/" + E["OWNER"]
+              url = "%s/actions/runners/%d" % (base, int(event["runner_id"]))
+              found = gh("GET", url, ok=(404,))
+              if event["action"] == "retire":
+                  # Deleting is what makes giving up safe: once GitHub agrees, no
+                  # job can be assigned; if one just was, it answers 422.
+                  if found:
+                      if not found["name"].startswith("fargate-"):
+                          return {"retired": False}
+                      try:
+                          gh("DELETE", url, ok=(404,))
+                      except RuntimeError as e:
+                          if " -> 422 " not in str(e):
+                              raise
+                          print("runner", found["name"], "is busy, kept")
+                          return {"retired": False}
+                      print("removed idle runner", found["name"])
+                  return {"retired": True}
+              runner = reusable().get(str(event.get("label")).lower())
+              task, n = str(event.get("task")), int(event.get("n", 0))
+              if event["action"] != "next" or not runner or not 1 < n <= 20 or not re.fullmatch("[A-Za-z0-9-]{1,40}", task):
+                  print("refused", event)
+                  return {"refused": "bad request"}
+              if found:
+                  return {"refused": "the previous runner is still registered"}
+              name = "fargate-reuse-%s-%d" % (task, n)
+              jit = gh("POST", base + "/actions/runners/generate-jitconfig", {
+                  "name": name, "runner_group_id": int(E["RUNNER_GROUP_ID"]),
+                  "labels": ["self-hosted", "linux", runner["arch"], runner["label"]]})
+              print("registered", name, "for", runner["label"])
+              return {"jit": jit["encoded_jit_config"], "runner_id": jit["runner"]["id"]}
+
+  # =========================================================================
+  # Scale-up handler (SQS -> Lambda -> JIT config -> Fargate RunTask)
+  # =========================================================================
+  ScaleUpLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-scale-up"
+      RetentionInDays: !Ref LogRetentionDays
+
+  ScaleUpRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: scale-up
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: logs:CreateLogStream
+                Resource: !GetAtt ScaleUpLogGroup.Arn
+              - Effect: Allow
+                Action: logs:PutLogEvents
+                Resource: !Sub "${ScaleUpLogGroup.Arn}:*"
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref PatSecret
+              - Effect: Allow
+                Action:
+                  - sqs:ReceiveMessage
+                  - sqs:DeleteMessage
+                  - sqs:GetQueueAttributes
+                  - sqs:ChangeMessageVisibility
+                Resource: !GetAtt JobQueue.Arn
+              - Effect: Allow
+                Action: ecs:RunTask
+                # The default runner's and every runner stack's task definitions.
+                Resource: !Sub "arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/${AWS::StackName}-runner-*:*"
+                Condition:
+                  ArnEquals:
+                    ecs:cluster: !GetAtt Cluster.Arn
+              - Effect: Allow
+                Action: ssm:GetParametersByPath
+                Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/gha-runner/${AWS::StackName}/runner*"
+              - Effect: Allow
+                Action: ecs:ListTasks
+                Resource: "*"
+                Condition:
+                  ArnEquals:
+                    ecs:cluster: !GetAtt Cluster.Arn
+              - Effect: Allow
+                Action: iam:PassRole
+                Resource:
+                  - !GetAtt TaskExecutionRole.Arn
+                  - !GetAtt TaskRole.Arn
+                  # Task roles of runner stacks that bring their own (path /gha-runner/<this stack>/).
+                  - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/gha-runner/${AWS::StackName}/*"
+                Condition:
+                  StringEquals:
+                    iam:PassedToService: ecs-tasks.amazonaws.com
+
+  ScaleUpFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      Description: Registers a JIT runner and starts a Fargate task for one queued job.
+      Runtime: python3.13
+      Architectures: [arm64]
+      Handler: index.handler
+      Timeout: 30
+      MemorySize: 128
+      Role: !GetAtt ScaleUpRole.Arn
+      LoggingConfig:
+        LogGroup: !Ref ScaleUpLogGroup
+      Environment:
+        Variables:
+          PAT_SECRET_ARN: !Ref PatSecret
+          APP_ID: !Ref GitHubAppId
+          INSTALLATION_ID: !Ref GitHubAppInstallationId
+          OWNER: !Ref GitHubOrg
+          REPO: !Ref GitHubRepo
+          RUNNER_GROUP_ID: !Ref RunnerGroupId
+          RUNNER_PREFIX: !Sub "/gha-runner/${AWS::StackName}"
+          MAX_RUNNERS: !Ref MaxRunners
+          IDLE_LIMIT: !Ref IdleLimit
+          REUSE_FUNCTION: !If [ReuseEnabled, !Ref ReuseFunction, ""]
+          QUEUE_URL: !Ref JobQueue
+          CLUSTER: !Ref Cluster
+          SUBNETS: !If
+            - UseNat
+            - !Join [",", [!Ref PrivateSubnetA, !Ref PrivateSubnetB]]
+            - !Join [",", [!Ref PublicSubnetA, !Ref PublicSubnetB]]
+          SECURITY_GROUP: !Ref RunnerSecurityGroup
+          ASSIGN_PUBLIC_IP: !If [UseNat, DISABLED, ENABLED]
+      Code:
+        ZipFile: |
+          import base64, calendar, hashlib, json, os, time, urllib.error, urllib.request, boto3
+          E = os.environ
+          ecs, sm, sqs, ssm = boto3.client("ecs"), boto3.client("secretsmanager"), boto3.client("sqs"), boto3.client("ssm")
+          SECRET = TOKEN = None
+          EXPIRES = 0
+          SHA256 = bytes.fromhex("3031300d060960864801650304020105000420")  # DigestInfo prefix for SHA-256
+
+          def b64u(data):
+              return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+
+          def der(data, i=0):
+              """One DER element: its content, and where the next element starts."""
+              n, i = data[i + 1], i + 2
+              if n & 0x80:
+                  size = n & 0x7F
+                  n, i = int.from_bytes(data[i:i + size], "big"), i + size
+              return data[i:i + n], i + n
+
+          def der_items(data):
+              body, _ = der(data)
+              items, i = [], 0
+              while i < len(body):
+                  item, i = der(body, i)
+                  items.append(item)
+              return items
+
+          def rsa_key(text):
+              """(modulus, private exponent) from a PEM private key, PKCS#1 or PKCS#8, or from that file in base64."""
+              text = text.strip().replace("\\n", "\n")
+              if "BEGIN" not in text:
+                  text = base64.b64decode(text).decode()
+              lines = [l.strip() for l in text.splitlines() if l.strip() and not l.startswith("-----")]
+              items = der_items(base64.b64decode("".join(lines)))
+              if len(items) < 9:  # PKCS#8 wraps the PKCS#1 key: version, algorithm, key
+                  items = der_items(items[2])
+              return int.from_bytes(items[1], "big"), int.from_bytes(items[3], "big")
+
+          def app_jwt(key_text):
+              """The GitHub App's JWT, signed RS256 with its private key. Valid ten minutes."""
+              n, d = rsa_key(key_text)
+              now = int(time.time())
+              claims = {"iat": now - 60, "exp": now + 540, "iss": int(E["APP_ID"])}
+              message = b64u(b'{"alg":"RS256","typ":"JWT"}') + "." + b64u(json.dumps(claims).encode())
+              k = (n.bit_length() + 7) // 8
+              tail = SHA256 + hashlib.sha256(message.encode()).digest()
+              padded = b"\x00\x01" + b"\xff" * (k - len(tail) - 3) + b"\x00" + tail
+              return message + "." + b64u(pow(int.from_bytes(padded, "big"), d, n).to_bytes(k, "big"))
+
+          def bearer():
+              """The token for GitHub: the PAT, or an installation token made from the app's key (good for an hour)."""
+              global SECRET, TOKEN, EXPIRES
+              SECRET = SECRET or sm.get_secret_value(SecretId=E["PAT_SECRET_ARN"])["SecretString"]
+              if not E["APP_ID"]:
+                  return SECRET
+              if not TOKEN or time.time() > EXPIRES - 300:
+                  req = urllib.request.Request(
+                      "https://api.github.com/app/installations/%s/access_tokens" % E["INSTALLATION_ID"], method="POST", data=b"{}",
+                      headers={"Authorization": "Bearer " + app_jwt(SECRET), "User-Agent": "fargate-runner",
+                               "Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"})
+                  try:
+                      with urllib.request.urlopen(req, timeout=10) as r:
+                          got = json.loads(r.read())
+                  except urllib.error.HTTPError as e:
+                      raise RuntimeError("GitHub token for app %s -> %s %s" % (E["APP_ID"], e.code, e.read()[:300]))
+                  TOKEN = got["token"]
+                  EXPIRES = calendar.timegm(time.strptime(got["expires_at"], "%Y-%m-%dT%H:%M:%SZ"))
+              return TOKEN
+
+          CACHE = [0, {}]
+
+          def runners():
+              """Runners by label, read from SSM and kept for a minute. Bad entries are logged and left out."""
+              if time.time() - CACHE[0] < 60:
+                  return CACHE[1]
+              good = {}
+              for page in ssm.get_paginator("get_parameters_by_path").paginate(Path=E["RUNNER_PREFIX"] + "/runner"):
+                  for p in page["Parameters"]:
+                      try:
+                          f = json.loads(p["Value"])
+                          assert f["label"] and f["taskDefinition"] and f["arch"] in ("arm64", "x64")
+                          good[str(f["label"]).lower()] = f
+                      except (ValueError, KeyError, TypeError, AssertionError):
+                          print("ignoring runner parameter", p["Name"])
+              CACHE[:] = [time.time(), good]
+              return good
+
+          def plan(job_labels):
+              """Runner labels and runner, or None."""
+              wanted = {x.lower() for x in job_labels}
+              for name, f in runners().items():
+                  if name in wanted:
+                      # Only its own label, so it cannot take another runner's job.
+                      return ["self-hosted", "linux", f["arch"], f["label"]], f
+              return None
+
+          def gh(method, path, body=None, ok=(), fresh=False):
+              auth = bearer()
+              req = urllib.request.Request(
+                  "https://api.github.com" + path, method=method,
+                  data=json.dumps(body).encode() if body else None,
+                  headers={"Authorization": "Bearer " + auth, "User-Agent": "fargate-runner",
+                           "Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"})
+              try:
+                  with urllib.request.urlopen(req, timeout=15) as r:
+                      data = r.read()
+                      return json.loads(data) if data else None
+              except urllib.error.HTTPError as e:
+                  if e.code == 401:
+                      PAT = None  # the token may have been rotated: read it again
+                      if not fresh:
+                          return gh(method, path, body, ok, fresh=True)
+                  if e.code in ok:
+                      return None
+                  raise RuntimeError("GitHub %s %s -> %s %s" % (method, path, e.code, e.read()[:300]))
+
+          def retry_soon(rec, seconds=10):
+              sqs.change_message_visibility(
+                  QueueUrl=E["QUEUE_URL"], ReceiptHandle=rec["receiptHandle"], VisibilityTimeout=seconds)
+
+          def spare_runner(base, label):
+              """Is a reused runner with this label online and waiting?"""
+              page = 1
+              while True:
+                  found = gh("GET", base + "/actions/runners?per_page=100&page=%d" % page)["runners"]
+                  if any(r["status"] == "online" and not r["busy"] and r["name"].startswith("fargate-reuse-")
+                         and label in [x["name"].lower() for x in r["labels"]] for r in found):
+                      return True
+                  if len(found) < 100:
+                      return False
+                  page += 1
+
+          def handler(event, context):
+              waiting = []  # messages to look at again shortly
+              for rec in event["Records"]:
+                  m = json.loads(rec["body"])
+                  job = gh("GET", "/repos/%s/actions/jobs/%s" % (m["repo"], m["job_id"]), ok=(404,))
+                  if not job:
+                      # A job created a moment ago can be invisible to the API for a
+                      # second or two; look again shortly before giving up on it.
+                      if int(rec["attributes"]["ApproximateReceiveCount"]) < 5:
+                          retry_soon(rec, 5)
+                          raise RuntimeError("job %s not found yet, retry" % m["job_id"])
+                      print("skip job", m["job_id"], "(not found)")
+                      continue
+                  # A runner takes whichever matching job is waiting, not necessarily the
+                  # one it was started for. If this job already ran (or is running) on
+                  # another runner, that runner was started for a different job, which
+                  # is still waiting, so we still owe one runner. Only a job that
+                  # finished without ever getting a runner (cancelled or skipped while
+                  # queued) needs none.
+                  if job["status"] == "completed" and not job.get("runner_id"):
+                      print("skip job", m["job_id"])
+                      continue
+                  # A reused runner is spare capacity: a job it took needs no new one.
+                  if (job.get("runner_name") or "").startswith("fargate-reuse-"):
+                      print("job", m["job_id"], "ran on a reused runner")
+                      continue
+                  planned = plan(job["labels"])
+                  if not planned:
+                      print("skip job", m["job_id"], "- no runner matches", job["labels"])
+                      continue
+                  labels, runner = planned
+                  base = "/repos/%s/%s" % (E["OWNER"], E["REPO"]) if E["REPO"] else "/orgs/" + E["OWNER"]
+                  reuse = bool(E["REUSE_FUNCTION"]) and runner.get("reuse") is True
+                  # Give an idle reused runner one chance to take the job. It is only
+                  # a delay: if the job is still queued next time, a task is started,
+                  # so a runner that expires meanwhile cannot strand the job.
+                  if (reuse and int(rec["attributes"]["ApproximateReceiveCount"]) == 1
+                          and spare_runner(base, runner["label"].lower())):
+                      print("job", m["job_id"], "- idle runner available, checking again")
+                      retry_soon(rec, 20)
+                      waiting.append({"itemIdentifier": rec["messageId"]})
+                      continue
+                  running = sum(len(p["taskArns"]) for p in ecs.get_paginator("list_tasks").paginate(
+                      cluster=E["CLUSTER"], desiredStatus="RUNNING"))
+                  if running >= int(E["MAX_RUNNERS"]):
+                      retry_soon(rec)
+                      raise RuntimeError("at MAX_RUNNERS (%d), retry later" % running)
+                  jit = gh("POST", base + "/actions/runners/generate-jitconfig", {
+                      "name": "fargate-%s-%s" % (m["job_id"], context.aws_request_id[:8]),
+                      "runner_group_id": int(E["RUNNER_GROUP_ID"]),
+                      "labels": labels})
+                  env = {"RUNNER_JIT_CONFIG": jit["encoded_jit_config"]}
+                  if E["REUSE_FUNCTION"]:
+                      # A runner's own "idle-limit" (1 to 900) beats the stack's IdleLimit.
+                      limit = runner.get("idle-limit")
+                      if not (isinstance(limit, int) and not isinstance(limit, bool) and 1 <= limit <= 900):
+                          limit = int(E["IDLE_LIMIT"])
+                      env.update(RUNNER_ID=jit["runner"]["id"], RUNNER_LABEL=runner["label"],
+                                 REUSE="true" if reuse else "false", REUSE_FUNCTION=E["REUSE_FUNCTION"],
+                                 REUSE_IDLE_SECONDS=limit)
+                  try:
+                      r = ecs.run_task(
+                          cluster=E["CLUSTER"], taskDefinition=runner["taskDefinition"], count=1,
+                          startedBy="job-%s" % m["job_id"],
+                          capacityProviderStrategy=[{
+                              "capacityProvider": "FARGATE_SPOT" if runner.get("spot") is True else "FARGATE", "weight": 1}],
+                          networkConfiguration={"awsvpcConfiguration": {
+                              "subnets": E["SUBNETS"].split(","), "securityGroups": [E["SECURITY_GROUP"]],
+                              "assignPublicIp": E["ASSIGN_PUBLIC_IP"]}},
+                          overrides={"containerOverrides": [{"name": "runner", "environment": [
+                              {"name": k, "value": str(v)} for k, v in env.items()]}]})
+                  except Exception:
+                      gh("DELETE", base + "/actions/runners/%s" % jit["runner"]["id"], ok=(404,))
+                      raise
+                  if r["failures"]:
+                      # Usually the account's Fargate vCPU quota. Remove the runner
+                      # registration that will never connect, and try again soon.
+                      gh("DELETE", base + "/actions/runners/%s" % jit["runner"]["id"], ok=(404,))
+                      retry_soon(rec)
+                      raise RuntimeError("run_task failed: %s" % r["failures"])
+                  print("started", r["tasks"][0]["taskArn"], "for job", m["job_id"])
+              return {"batchItemFailures": waiting}
+
+  ScaleUpEventSourceMapping:
+    Type: AWS::Lambda::EventSourceMapping
+    Properties:
+      FunctionName: !Ref ScaleUpFunction
+      EventSourceArn: !GetAtt JobQueue.Arn
+      BatchSize: 1
+      # Lets a delayed job go back to the queue without counting as an error.
+      FunctionResponseTypes: [ReportBatchItemFailures]
+      Enabled: true
+
+# ---------------------------------------------------------------------------
+# Outputs
+# ---------------------------------------------------------------------------
+  # =========================================================================
+  # Alarm: the scale-up Lambda is what starts runners, so when it fails, jobs wait
+  # =========================================================================
+  AlarmTopic:
+    Type: AWS::SNS::Topic
+    Condition: HasAlarmEmail
+    Properties:
+      DisplayName: Fargate runner alarms
+      Subscription:
+        - { Protocol: email, Endpoint: !Ref AlarmEmail }
+
+  ScaleUpErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: HasAlarmEmail
+    Properties:
+      AlarmDescription: >-
+        The scale-up Lambda failed, so queued jobs may be waiting for a runner. A
+        common cause is the GitHub API rate limit of the token it uses: read its log group.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - { Name: FunctionName, Value: !Ref ScaleUpFunction }
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
+      OKActions: [!Ref AlarmTopic]
+
+Outputs:
+  RunnerSsmPrefix:
+    Description: >-
+      Give this to base-runner.yaml stacks as SsmPrefix. The Lambdas read every
+      runner under <prefix>/runner/.
+    Value: !Sub "/gha-runner/${AWS::StackName}"
+
+  WebhookUrl:
+    Description: Payload URL for the GitHub webhook (content type application/json, event "Workflow jobs").
+    Value: !Sub "https://${WebhookRestApi}.execute-api.${AWS::Region}.amazonaws.com/${WebhookApiStage}/webhook"
+
+  WebhookSecretCommand:
+    Description: Command that prints the value to enter as the GitHub webhook "Secret".
+    Value: !Sub "aws secretsmanager get-secret-value --region ${AWS::Region} --secret-id ${WebhookSecret} --query SecretString --output text"
+
+  RunnerRepositoryUri:
+    Condition: UseDefaultImage
+    Description: ECR repository to push the runner image to (tag latest).
+    Value: !GetAtt RunnerRepository.RepositoryUri
+
+  ClusterName:
+    Description: ECS cluster the runner tasks run in.
+    Value: !Ref Cluster
+
+  IngressQueueUrl:
+    Description: SQS queue holding raw webhook deliveries until they are validated.
+    Value: !Ref IngressQueue
+
+  JobQueueUrl:
+    Description: SQS queue buffering queued jobs.
+    Value: !Ref JobQueue
+
+  DeadLetterQueueUrl:
+    Description: Webhook deliveries and jobs that could not be processed land here after repeated failures.
+    Value: !Ref JobDeadLetterQueue

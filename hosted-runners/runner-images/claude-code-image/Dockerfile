@@ -1,0 +1,26 @@
+# Runner image with Node.js and the Claude Code CLI, for jobs that send Claude a
+# prompt. The job supplies the credentials; none are built in.
+#
+# It is the ubuntu image plus the CLI, so build ../ubuntu-image first and name it:
+#
+#   docker buildx build $(grep -E '^[A-Z_]+=' ../versions.env | sed 's/^/--build-arg /') \
+#     --build-arg UBUNTU_IMAGE=<ubuntu image> --platform linux/amd64 -t <tag> .
+#
+# The versions come from ../versions.env, so none has a default here.
+ARG NODE_VERSION
+FROM node:${NODE_VERSION}-bookworm-slim AS node
+
+ARG UBUNTU_IMAGE
+FROM ${UBUNTU_IMAGE}
+ARG CLAUDE_CODE_VERSION
+# The version stays the one built into the image.
+ENV DISABLE_AUTOUPDATER=1
+USER root
+COPY --from=node /usr/local/bin/node /usr/local/bin/node
+COPY --from=node /usr/local/lib/node_modules /usr/local/lib/node_modules
+RUN set -eux; \
+    ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm; \
+    ln -s ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx; \
+    npm install -g "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION:?}"; \
+    claude --version; \
+    rm -rf /root/.npm /root/.claude /root/.claude.json

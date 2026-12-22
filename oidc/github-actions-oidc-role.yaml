@@ -1,0 +1,128 @@
+AWSTemplateFormatVersion: "2010-09-09"
+
+Description: IAM role that one repository's GitHub Actions workflows assume through OIDC.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label:
+          default: Who may assume the role
+        Parameters:
+          - GitHubOrg
+          - GitHubRepo
+          - GitHubBranch
+          - GitHubEnvironment
+          - SubjectOverride
+      - Label:
+          default: What the role may do
+        Parameters:
+          - ManagedPolicyArns
+          - MaxSessionSeconds
+      - Label:
+          default: Account setup
+        Parameters:
+          - CreateOidcProvider
+
+Parameters:
+  GitHubOrg:
+    Type: String
+    Description: GitHub organization or user that owns the repository.
+    AllowedPattern: "^[A-Za-z0-9][A-Za-z0-9-]*$"
+
+  GitHubRepo:
+    Type: String
+    Description: Repository name, without the owner.
+    AllowedPattern: "^[A-Za-z0-9._-]+$"
+
+  GitHubBranch:
+    Type: String
+    Default: main
+    Description: Branch whose workflow runs may assume the role. Ignored if GitHubEnvironment is set.
+    AllowedPattern: "^[A-Za-z0-9._/-]+$"
+
+  GitHubEnvironment:
+    Type: String
+    Default: ""
+    Description: >-
+      GitHub environment name. If set, only jobs that declare this environment
+      may assume the role, from any branch the environment's rules allow.
+
+  SubjectOverride:
+    Type: String
+    Default: ""
+    Description: >-
+      Exact "sub" claim to trust, replacing the one built from the values above.
+      Needed if your tokens use a different subject format, for example one
+      that includes owner and repository IDs.
+
+  ManagedPolicyArns:
+    Type: CommaDelimitedList
+    Default: ""
+    Description: >-
+      IAM managed policy ARNs that grant the role its permissions. Blank gives
+      a role with no permissions, enough to test sign-in.
+
+  MaxSessionSeconds:
+    Type: Number
+    Default: 3600
+    MinValue: 3600
+    MaxValue: 43200
+    Description: Longest session a workflow may request.
+
+  CreateOidcProvider:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      An account can hold only one GitHub OIDC provider. Use "true" for the
+      first stack in the account and "false" if the provider already exists.
+
+Conditions:
+  CreateProvider: !Equals [!Ref CreateOidcProvider, "true"]
+  UseEnvironment: !Not [!Equals [!Ref GitHubEnvironment, ""]]
+  UseOverride: !Not [!Equals [!Ref SubjectOverride, ""]]
+  HasPolicies: !Not [!Equals [!Join ["", !Ref ManagedPolicyArns], ""]]
+
+Resources:
+  # Shared by every role in the account, so it outlives this stack.
+  GitHubOidcProvider:
+    Type: AWS::IAM::OIDCProvider
+    Condition: CreateProvider
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Url: https://token.actions.githubusercontent.com
+      ClientIdList:
+        - sts.amazonaws.com
+
+  WorkflowRole:
+    Type: AWS::IAM::Role
+    Properties:
+      Description: !Sub "GitHub Actions role for ${GitHubOrg}/${GitHubRepo}"
+      MaxSessionDuration: !Ref MaxSessionSeconds
+      ManagedPolicyArns: !If [HasPolicies, !Ref ManagedPolicyArns, !Ref "AWS::NoValue"]
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !If
+                - CreateProvider
+                - !Ref GitHubOidcProvider
+                - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:oidc-provider/token.actions.githubusercontent.com"
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                "token.actions.githubusercontent.com:aud": sts.amazonaws.com
+                "token.actions.githubusercontent.com:sub": !If
+                  - UseOverride
+                  - !Ref SubjectOverride
+                  - !If
+                    - UseEnvironment
+                    - !Sub "repo:${GitHubOrg}/${GitHubRepo}:environment:${GitHubEnvironment}"
+                    - !Sub "repo:${GitHubOrg}/${GitHubRepo}:ref:refs/heads/${GitHubBranch}"
+
+Outputs:
+  RoleArn:
+    Description: Use as role-to-assume in aws-actions/configure-aws-credentials.
+    Value: !GetAtt WorkflowRole.Arn

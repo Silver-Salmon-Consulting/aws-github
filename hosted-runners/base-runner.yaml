@@ -1,0 +1,228 @@
+AWSTemplateFormatVersion: "2010-09-09"
+
+Description: >-
+  One runner for the Fargate GitHub hosted-runners stack: a task definition and the
+  SSM parameter that lets the hosted-runners stack's Lambdas match jobs to it.
+
+# One stack per runner, for example maa-small and maa-medium with different CPU and
+# memory. The hosted-runners stack (fargate-runners.yaml) must exist first; its
+# RunnerSsmPrefix output is this stack's SsmPrefix. Where the task runs (roles, log
+# group, base image) is read from SSM under <SsmPrefix>/infra/, and the runner is
+# published as <SsmPrefix>/runner/<Label>. A job with `runs-on: <Label>` gets a task of
+# this runner. Deleting the stack removes the runner; the hosted-runners stack keeps working.
+
+# ---------------------------------------------------------------------------
+# Metadata
+# ---------------------------------------------------------------------------
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label:
+          default: Runner
+        Parameters:
+          - SsmPrefix
+          - Label
+          - Image
+          - CpuArchitecture
+      - Label:
+          default: Size
+        Parameters:
+          - Cpu
+          - Memory
+          - EphemeralStorageGiB
+      - Label:
+          default: Behavior
+        Parameters:
+          - UseFargateSpot
+          - MaxRunnerSeconds
+          - Reuse
+          - IdleLimit
+          - TaskRoleArn
+    ParameterLabels:
+      SsmPrefix:
+        default: SSM prefix (RunnerSsmPrefix output of the hosted-runners stack)
+      Label:
+        default: Label (runs-on) of this runner
+      Image:
+        default: Runner image (blank = the hosted-runners stack's base image)
+      UseFargateSpot:
+        default: Use Fargate Spot
+      Reuse:
+        default: Let a task run more than one job
+      IdleLimit:
+        default: Seconds an idle reused runner waits (0 = the hosted-runners stack's IdleLimit)
+      TaskRoleArn:
+        default: Task role (blank = the hosted-runners stack's shared role)
+
+# ---------------------------------------------------------------------------
+# Parameters
+# ---------------------------------------------------------------------------
+Parameters:
+  SsmPrefix:
+    Type: String
+    AllowedPattern: "^/gha-runner/[A-Za-z0-9-]+$"
+    ConstraintDescription: The RunnerSsmPrefix output of the hosted-runners stack, such as /gha-runner/maa-runners.
+    Description: >-
+      The RunnerSsmPrefix output of the hosted-runners stack this runner belongs to.
+
+  Label:
+    Type: String
+    AllowedPattern: "^[a-z0-9][a-z0-9_-]{0,62}$"
+    ConstraintDescription: Lower case letters, digits, "-" and "_"; at most 63 characters.
+    Description: >-
+      The label jobs name in runs-on, for example maa-small. It must be unique
+      among the hosted-runners stack's runners, and a job may name only one runner.
+
+  Image:
+    Type: String
+    Default: ""
+    Description: >-
+      Full image URI of the runner container, for the architecture below. Blank =
+      the base image the hosted-runners stack publishes (<SsmPrefix>/infra/default-image).
+
+  CpuArchitecture:
+    Type: String
+    Default: X86_64
+    AllowedValues: [X86_64, ARM64]
+    Description: Must match the architecture the image was built for.
+
+  Cpu:
+    Type: String
+    Default: "2048"
+    AllowedValues: ["256", "512", "1024", "2048", "4096", "8192", "16384"]
+    Description: Fargate CPU units.
+
+  Memory:
+    Type: Number
+    Default: 8192
+    MinValue: 512
+    MaxValue: 122880
+    Description: Memory in MiB. Fargate allows only some combinations with Cpu; ECS refuses the others.
+
+  EphemeralStorageGiB:
+    Type: Number
+    Default: 30
+    MinValue: 21
+    MaxValue: 200
+    Description: Task ephemeral storage in GiB (work directory, checkouts, caches).
+
+  UseFargateSpot:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      Run on Fargate Spot for up to ~70% savings. Spot tasks can be interrupted
+      with a 2 minute warning, which fails the running job (re-run it).
+
+  MaxRunnerSeconds:
+    Type: Number
+    Default: 21600
+    MinValue: 300
+    Description: >-
+      Hard time limit per task. Also reaps runners that never receive a job. Set
+      higher than your longest job.
+
+  Reuse:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      "true" lets a task of this runner run more jobs, when the hosted-runners stack's
+      IdleLimit is set. Only for trusted workflows.
+
+  IdleLimit:
+    Type: Number
+    Default: 0
+    MinValue: 0
+    MaxValue: 900
+    Description: >-
+      Seconds an idle reused task of this runner waits for the next job. 0 = the
+      hosted-runners stack's IdleLimit. Has no effect unless Reuse is "true".
+
+  TaskRoleArn:
+    Type: String
+    Default: ""
+    AllowedPattern: "^$|^arn:[a-z-]+:iam::[0-9]{12}:role/gha-runner/[A-Za-z0-9-]+/.+$"
+    ConstraintDescription: Blank, or a role whose path is /gha-runner/<hosted-runners stack name>/.
+    Description: >-
+      The AWS permissions jobs of this runner get. Blank = the hosted-runners stack's
+      shared task role. A role of your own must trust ecs-tasks.amazonaws.com, sit
+      under the path /gha-runner/<hosted-runners stack name>/ (which is what the scale-up
+      Lambda may pass), and, with Reuse, be allowed lambda:InvokeFunction on the
+      hosted-runners stack's reuse Lambda.
+
+# ---------------------------------------------------------------------------
+# Conditions
+# ---------------------------------------------------------------------------
+Conditions:
+  IsArm: !Equals [!Ref CpuArchitecture, ARM64]
+  UseDefaultImage: !Equals [!Ref Image, ""]
+  HasTaskRole: !Not [!Equals [!Ref TaskRoleArn, ""]]
+  HasIdleLimit: !Not [!Equals [!Ref IdleLimit, "0"]]
+
+Resources:
+  TaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Sub "{{resolve:ssm:${SsmPrefix}/infra/family-prefix}}${Label}"
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      Cpu: !Ref Cpu
+      Memory: !Ref Memory
+      EphemeralStorage:
+        SizeInGiB: !Ref EphemeralStorageGiB
+      RuntimePlatform:
+        OperatingSystemFamily: LINUX
+        CpuArchitecture: !Ref CpuArchitecture
+      ExecutionRoleArn: !Sub "{{resolve:ssm:${SsmPrefix}/infra/execution-role-arn}}"
+      TaskRoleArn: !If
+        - HasTaskRole
+        - !Ref TaskRoleArn
+        - !Sub "{{resolve:ssm:${SsmPrefix}/infra/task-role-arn}}"
+      ContainerDefinitions:
+        - Name: runner
+          Image: !If
+            - UseDefaultImage
+            - !Sub "{{resolve:ssm:${SsmPrefix}/infra/default-image}}"
+            - !Ref Image
+          Essential: true
+          StopTimeout: 120
+          Environment:
+            - Name: RUNNER_MAX_SECONDS
+              Value: !Ref MaxRunnerSeconds
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Sub "{{resolve:ssm:${SsmPrefix}/infra/log-group}}"
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: !Ref Label
+
+  # What the hosted-runners stack's Lambdas read. The task definition ARN includes its
+  # revision, so an update that changes the task definition changes this too.
+  RunnerParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub "${SsmPrefix}/runner/${Label}"
+      Type: String
+      Description: !Sub "Runner ${Label}"
+      Value: !If
+        - HasIdleLimit
+        - !Sub
+          - '{"label":"${Label}","taskDefinition":"${TaskDefinition}","arch":"${Arch}","spot":${UseFargateSpot},"reuse":${Reuse},"idle-limit":${IdleLimit}}'
+          - Arch: !If [IsArm, arm64, x64]
+        - !Sub
+          - '{"label":"${Label}","taskDefinition":"${TaskDefinition}","arch":"${Arch}","spot":${UseFargateSpot},"reuse":${Reuse}}'
+          - Arch: !If [IsArm, arm64, x64]
+
+Outputs:
+  Label:
+    Description: The runs-on label of this runner.
+    Value: !Ref Label
+
+  TaskDefinitionArn:
+    Description: The task definition jobs of this runner run.
+    Value: !Ref TaskDefinition
+
+  RunnerParameterName:
+    Description: Where the hosted-runners stack finds this runner.
+    Value: !Ref RunnerParameter

@@ -1,0 +1,34 @@
+name: Validate CloudFormation templates
+
+# Validate every CloudFormation template in the repo on each push and PR.
+# Uses cfn-lint, which parses the templates and checks resource schemas,
+# intrinsic functions, and attribute placement without needing AWS credentials.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Install dev dependencies
+        run: pip install -r requirements-dev.txt
+
+      - name: Lint CloudFormation templates
+        run: scripts/lint.sh
+
+      - name: Test the runner Lambdas' GitHub App sign-in
+        run: python hosted-runners/tests/app_token_test.py
+
+      - name: Test how the runner Lambdas match jobs to runners
+        run: python hosted-runners/tests/runner_match_test.py

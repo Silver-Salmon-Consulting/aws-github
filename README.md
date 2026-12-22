@@ -8,6 +8,7 @@ validated in CI with [cfn-lint](https://github.com/aws-cloudformation/cfn-lint).
 | Folder | What is in it |
 |---|---|
 | `hosted-runners/` | The Fargate runners platform (`fargate-runners.yaml`), the per-runner stack (`base-runner.yaml`), the runner images (`runner-images/`) and tests |
+| `runners/` | Self-contained runners that are not GitHub runners. `claude-code/`: a task that runs Claude with a GitHub MCP server sidecar for a workflow (`claude-code.yaml`), its image, versions and tests |
 | `oidc/` | The IAM role a repository's workflows assume (`github-actions-oidc-role.yaml`) |
 
 ## GitHub Actions ephemeral Fargate runners

@@ -658,6 +658,20 @@ Resources:
       ManagedPolicyArns:
         - arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
 
+  # Lets a task call the reuse Lambda, which removes an idle or finished runner and registers
+  # the next one for a reused task. Runner stacks attach it to their task role; its ARN is in
+  # SSM at <SsmPrefix>/infra/reuse-policy-arn.
+  ReusePolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      Description: !Sub "Call the reuse Lambda of ${AWS::StackName}"
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Action: lambda:InvokeFunction
+            Resource: !GetAtt ReuseFunction.Arn
+
   # What the workflow job itself can do in AWS. No permissions by default.
   TaskRole:
     Type: AWS::IAM::Role
@@ -668,17 +682,11 @@ Resources:
           - Effect: Allow
             Principal: { Service: ecs-tasks.amazonaws.com }
             Action: sts:AssumeRole
-      ManagedPolicyArns: !If [HasRunnerPolicy, [!Ref RunnerManagedPolicyArn], !Ref "AWS::NoValue"]
-      # The runner supervisor asks the reuse Lambda for registrations. Job steps
-      # share this role, so that Lambda checks every request.
-      Policies:
-        - PolicyName: reuse
-          PolicyDocument:
-            Version: "2012-10-17"
-            Statement:
-              - Effect: Allow
-                Action: lambda:InvokeFunction
-                Resource: !GetAtt ReuseFunction.Arn
+      # ReusePolicy lets the runner supervisor call the reuse Lambda. Job steps share
+      # this role, so that Lambda checks every request.
+      ManagedPolicyArns:
+        - !Ref ReusePolicy
+        - !If [HasRunnerPolicy, !Ref RunnerManagedPolicyArn, !Ref "AWS::NoValue"]
 
   # The default runner: the task definition a base-runner.yaml stack would make,
   # from the base image. Other runners come from those stacks.
@@ -738,13 +746,13 @@ Resources:
       Type: String
       Value: !GetAtt TaskExecutionRole.Arn
 
-  # The task role of every runner stack may invoke this Lambda.
-  InfraReuseFunctionParameter:
+  # Runner stacks attach this policy to their task role.
+  InfraReusePolicyParameter:
     Type: AWS::SSM::Parameter
     Properties:
-      Name: !Sub "${SsmPrefix}/infra/reuse-function-arn"
+      Name: !Sub "${SsmPrefix}/infra/reuse-policy-arn"
       Type: String
-      Value: !GetAtt ReuseFunction.Arn
+      Value: !Ref ReusePolicy
 
   InfraLogGroupParameter:
     Type: AWS::SSM::Parameter

@@ -224,19 +224,19 @@ Resources:
           - Effect: Allow
             Principal: { Service: ecs-tasks.amazonaws.com }
             Action: sts:AssumeRole
-      ManagedPolicyArns: !If [HasManagedPolicies, !Ref ManagedPolicyArns, !Ref "AWS::NoValue"]
-      # The runner supervisor calls the hosted-runners stack's reuse Lambda to remove an
-      # idle or finished runner, and with Reuse to get its next registration. Every task
-      # needs this, whether or not Reuse is on. Job steps share this role, so that Lambda
-      # checks every request.
-      Policies:
-        - PolicyName: reuse
-          PolicyDocument:
-            Version: "2012-10-17"
-            Statement:
-              - Effect: Allow
-                Action: lambda:InvokeFunction
-                Resource: !Sub "{{resolve:ssm:${SsmPrefix}/infra/reuse-function-arn}}"
+      # The hosted-runners stack's reuse policy lets the runner supervisor call its reuse
+      # Lambda to remove an idle or finished runner, and with Reuse to get its next
+      # registration. Every task needs it, whether or not Reuse is on. Job steps share this
+      # role, so that Lambda checks every request. Your own policies come after it.
+      ManagedPolicyArns: !If
+        - HasManagedPolicies
+        - !Split
+          - ","
+          - !Join
+            - ","
+            - - !Sub "{{resolve:ssm:${SsmPrefix}/infra/reuse-policy-arn}}"
+              - !Join [",", !Ref ManagedPolicyArns]
+        - - !Sub "{{resolve:ssm:${SsmPrefix}/infra/reuse-policy-arn}}"
 
   TaskDefinition:
     Type: AWS::ECS::TaskDefinition

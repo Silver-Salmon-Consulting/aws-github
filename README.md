@@ -278,8 +278,9 @@ trust policy and pass the exact value as `SubjectOverride`.
 ## Validation
 
 All templates must pass cfn-lint with zero errors and warnings. CI
-(`.github/workflows/validate-templates.yml`) lints every template on push and
-pull request, and runs the tests in `hosted-runners/tests/`. To lint locally:
+(`.github/workflows/ci.yml`) lints every template on push and
+pull request and runs the tests in `hosted-runners/tests/`; only if that passes does it
+build the runner images that changed. To lint locally:
 
 ```bash
 python3 -m venv .venv && . .venv/bin/activate

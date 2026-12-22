@@ -60,10 +60,12 @@ Metadata:
 Parameters:
   SsmPrefix:
     Type: String
-    AllowedPattern: "^/gha-runner/[A-Za-z0-9-]+$"
-    ConstraintDescription: The RunnerSsmPrefix output of the hosted-runners stack, such as /gha-runner/my-runners.
+    MaxLength: 100
+    AllowedPattern: "^/[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*$"
+    ConstraintDescription: "The same SSM prefix as the hosted-runners stack: a path that starts with / and has no trailing /, such as /gha-runner/my-runners."
     Description: >-
-      The RunnerSsmPrefix output of the hosted-runners stack this runner belongs to.
+      The SsmPrefix the hosted-runners stack this runner belongs to was deployed with (its
+      RunnerSsmPrefix output). Any path, as long as it is the same one.
 
   Label:
     Type: String

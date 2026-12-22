@@ -6,6 +6,7 @@ image="$1"
 work="$(mktemp -d)"
 failed=0
 mkdir -p "$work/bin" "$work/out"
+chmod 777 "$work/out" # the container runs as another user
 
 cat >"$work/bin/aws" <<'STUB'
 #!/usr/bin/env bash
@@ -19,7 +20,7 @@ cat >"$work/bin/claude" <<'STUB'
 echo "token=$GITHUB_TOKEN" >/out/claude
 echo "param=${CLAUDE_TOKEN_PARAMETER:-unset}" >>/out/claude
 echo "args=$*" >>/out/claude
-for i in "$@"; do [ -f "$i" ] && cp "$i" /out/mcp.json; done
+for i in "$@"; do if [ -f "$i" ]; then cp "$i" /out/mcp.json; fi; done
 STUB
 chmod +x "$work"/bin/*
 

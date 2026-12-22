@@ -1308,7 +1308,7 @@ Resources:
           ASSIGN_PUBLIC_IP: !If [UseNat, DISABLED, ENABLED]
       Code:
         ZipFile: |
-          import base64, calendar, hashlib, json, os, time, urllib.error, urllib.request, boto3
+          import base64, calendar, hashlib, json, os, re, time, urllib.error, urllib.request, boto3
           E = os.environ
           ecs, sm, sqs, ssm = boto3.client("ecs"), boto3.client("secretsmanager"), boto3.client("sqs"), boto3.client("ssm")
           SECRET = TOKEN = None
@@ -1486,10 +1486,21 @@ Resources:
                   if running >= int(E["MAX_RUNNERS"]):
                       retry_soon(rec)
                       raise RuntimeError("at MAX_RUNNERS (%d), retry later" % running)
-                  jit = gh("POST", base + "/actions/runners/generate-jitconfig", {
-                      "name": "fargate-%s-%s" % (m["job_id"], context.aws_request_id[:8]),
-                      "runner_group_id": int(E["RUNNER_GROUP_ID"]),
-                      "labels": labels})
+                  # The runner is named after the job, and GitHub allows one runner of a
+                  # name. So when another stack (say, in another region) with the same
+                  # label already registered a runner for this job, this one is refused
+                  # and starts nothing. A runner that is deleted frees the name, so a
+                  # retry after a failed start still works.
+                  try:
+                      jit = gh("POST", base + "/actions/runners/generate-jitconfig", {
+                          "name": "fargate-%s" % m["job_id"],
+                          "runner_group_id": int(E["RUNNER_GROUP_ID"]),
+                          "labels": labels})
+                  except RuntimeError as err:
+                      if re.search(r"-> (409|422)\b", str(err)) and "already exists" in str(err).lower():
+                          print("skip job", m["job_id"], "- a runner for it is already registered")
+                          continue
+                      raise
                   env = {"RUNNER_JIT_CONFIG": jit["encoded_jit_config"]}
                   # The runner stack sets Reuse and IdleLimit (seconds, 1 to 900).
                   limit = runner.get("idle-limit")

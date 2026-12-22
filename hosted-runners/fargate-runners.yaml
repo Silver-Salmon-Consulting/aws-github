@@ -38,7 +38,6 @@ Metadata:
           default: Scaling
         Parameters:
           - MaxRunners
-          - IdleLimit
       - Label:
           default: Network
         Parameters:
@@ -78,8 +77,6 @@ Metadata:
         default: Use Fargate Spot
       MaxRunners:
         default: Maximum concurrent runners
-      IdleLimit:
-        default: Seconds an idle task waits for another job (0 = off: idle tasks are not removed)
       NatMode:
         default: Outbound internet for runners
       CreateInterfaceEndpoints:
@@ -253,21 +250,6 @@ Parameters:
       default runner and every runner stack that does not name a role of its own
       use this role.
 
-  IdleLimit:
-    Type: Number
-    Default: 30
-    MinValue: 0
-    MaxValue: 900
-    Description: >-
-      Turns on the reuse Lambda, which lets idle tasks shut down, and sets how long a
-      reusable task waits for another job. This is the only place the wait is set; runner
-      stacks (base-runner.yaml) do not have their own. A task of a runner with Reuse on
-      cleans up after its job and waits this many seconds for another. Any task that gets
-      no job at all, such as a spare from a cancelled job, is removed 5 minutes after it
-      starts. 0 turns all of that off: every task runs one job, and a task that never gets
-      one keeps running until MaxRunnerSeconds. Needs an image from the same release as
-      this template. Reuse is only for trusted workflows.
-
   MaxRunners:
     Type: Number
     Default: 10
@@ -385,7 +367,6 @@ Conditions:
   UseNat: !Equals [!Ref NatMode, SingleNat]
   UseEndpoints: !Equals [!Ref CreateInterfaceEndpoints, "true"]
   HasRunnerPolicy: !Not [!Equals [!Ref RunnerManagedPolicyArn, ""]]
-  ReuseEnabled: !Not [!Equals [!Ref IdleLimit, "0"]]
   UseApp: !Not [!Equals [!Ref GitHubAppPrivateKey, ""]]
   HasAlarmEmail: !Not [!Equals [!Ref AlarmEmail, ""]]
 
@@ -690,16 +671,14 @@ Resources:
       ManagedPolicyArns: !If [HasRunnerPolicy, [!Ref RunnerManagedPolicyArn], !Ref "AWS::NoValue"]
       # The runner supervisor asks the reuse Lambda for registrations. Job steps
       # share this role, so that Lambda checks every request.
-      Policies: !If
-        - ReuseEnabled
-        - - PolicyName: reuse
-            PolicyDocument:
-              Version: "2012-10-17"
-              Statement:
-                - Effect: Allow
-                  Action: lambda:InvokeFunction
-                  Resource: !GetAtt ReuseFunction.Arn
-        - !Ref AWS::NoValue
+      Policies:
+        - PolicyName: reuse
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource: !GetAtt ReuseFunction.Arn
 
   # The default runner: the task definition a base-runner.yaml stack would make,
   # from the base image. Other runners come from those stacks.
@@ -759,18 +738,14 @@ Resources:
       Type: String
       Value: !GetAtt TaskExecutionRole.Arn
 
-  # Runner stacks that turn on Reuse let their task role invoke this Lambda. When reuse is
-  # off (IdleLimit 0) it names a function that does not exist, so that grant is harmless.
+  # Runner stacks that turn on Reuse let their task role invoke this Lambda.
   InfraReuseFunctionParameter:
     Type: AWS::SSM::Parameter
     Properties:
       Name: !Sub "${SsmPrefix}/infra/reuse-function-arn"
       Type: String
       Value: !If
-        - ReuseEnabled
-        - !GetAtt ReuseFunction.Arn
-        - !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:none"
-
+      Value: !GetAtt ReuseFunction.Arn
   InfraLogGroupParameter:
     Type: AWS::SSM::Parameter
     Properties:
@@ -1038,18 +1013,16 @@ Resources:
           ThrottlingRateLimit: 100
 
   # =========================================================================
-  # Reuse handler (runner supervisor -> Lambda), only with IdleLimit
+  # Reuse handler (runner supervisor -> Lambda)
   # =========================================================================
   ReuseLogGroup:
     Type: AWS::Logs::LogGroup
-    Condition: ReuseEnabled
     Properties:
       LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-reuse"
       RetentionInDays: !Ref LogRetentionDays
 
   ReuseRole:
     Type: AWS::IAM::Role
-    Condition: ReuseEnabled
     Properties:
       AssumeRolePolicyDocument:
         Version: "2012-10-17"
@@ -1077,7 +1050,6 @@ Resources:
 
   ReuseFunction:
     Type: AWS::Lambda::Function
-    Condition: ReuseEnabled
     Properties:
       Description: Removes idle runners and registers the next runner for a reused task.
       Runtime: python3.13
@@ -1325,8 +1297,7 @@ Resources:
           RUNNER_GROUP_ID: !Ref RunnerGroupId
           RUNNER_PREFIX: !Sub "${SsmPrefix}"
           MAX_RUNNERS: !Ref MaxRunners
-          IDLE_LIMIT: !Ref IdleLimit
-          REUSE_FUNCTION: !If [ReuseEnabled, !Ref ReuseFunction, ""]
+          REUSE_FUNCTION: !Ref ReuseFunction
           QUEUE_URL: !Ref JobQueue
           CLUSTER: !Ref Cluster
           SUBNETS: !If
@@ -1500,7 +1471,7 @@ Resources:
                       continue
                   labels, runner = planned
                   base = "/repos/%s/%s" % (E["OWNER"], E["REPO"]) if E["REPO"] else "/orgs/" + E["OWNER"]
-                  reuse = bool(E["REUSE_FUNCTION"]) and runner.get("reuse") is True
+                  reuse = runner.get("reuse") is True
                   # Give an idle reused runner one chance to take the job. It is only
                   # a delay: if the job is still queued next time, a task is started,
                   # so a runner that expires meanwhile cannot strand the job.
@@ -1520,11 +1491,13 @@ Resources:
                       "runner_group_id": int(E["RUNNER_GROUP_ID"]),
                       "labels": labels})
                   env = {"RUNNER_JIT_CONFIG": jit["encoded_jit_config"]}
-                  if E["REUSE_FUNCTION"]:
-                      limit = int(E["IDLE_LIMIT"])
-                      env.update(RUNNER_ID=jit["runner"]["id"], RUNNER_LABEL=runner["label"],
-                                 REUSE="true" if reuse else "false", REUSE_FUNCTION=E["REUSE_FUNCTION"],
-                                 REUSE_IDLE_SECONDS=limit)
+                  # The runner stack sets Reuse and IdleLimit (seconds, 1 to 900).
+                  limit = runner.get("idle-limit")
+                  if not (isinstance(limit, int) and not isinstance(limit, bool) and 1 <= limit <= 900):
+                      limit = 30
+                  env.update(RUNNER_ID=jit["runner"]["id"], RUNNER_LABEL=runner["label"],
+                             REUSE="true" if reuse else "false", REUSE_FUNCTION=E["REUSE_FUNCTION"],
+                             REUSE_IDLE_SECONDS=limit)
                   try:
                       r = ecs.run_task(
                           cluster=E["CLUSTER"], taskDefinition=runner["taskDefinition"], count=1,

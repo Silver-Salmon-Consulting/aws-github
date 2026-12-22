@@ -159,7 +159,7 @@ done
 The runner stack takes only the same `SsmPrefix` as the hosted-runners stack (its `RunnerSsmPrefix` output).
 Its other parameters: `Label`, `Image` (blank = the hosted-runners stack's base image),
 `CpuArchitecture`, `Cpu`, `Memory`, `EphemeralStorageGiB`, `UseFargateSpot`,
-`MaxRunnerSeconds`, `Reuse` and `ManagedPolicyArns`. It also works as a
+`MaxRunnerSeconds`, `Reuse`, `IdleLimit` and `ManagedPolicyArns`. It also works as a
 StackSet template, one stack instance per runner.
 
 - A job names one runner label, for example `runs-on: maa-large`. A job naming two
@@ -189,15 +189,15 @@ jobs that name those labels match nothing, and their webhooks are not retried:
 re-run those jobs. The parameter `ContainerImage` is now `DefaultImage`.
 
 ### Reusing runners
-
-By default every job gets a new task. To skip the start-up time, set
-`IdleLimit` (try `30` to `60`) on the hosted-runners stack and set `Reuse` to `true` on a runner stack.
-The wait is set only there; a runner stack has no `IdleLimit` of its own. The same setting also
-removes tasks that never get a job (5 minutes after they start), so leave it above 0 even if you do not use `Reuse`.
+By default every job gets a new task. To skip the start-up time,
+set `Reuse` to `true` on a runner stack, and `IdleLimit` (try `30` to `60`) to how long a task waits for
+set `Reuse` to `true` on a runner stack, and `IdleLimit` (try `30` to `60`) to how long a task waits for
+the next job. Each runner stack decides this for its own runner; the hosted-runners stack has no
+reuse setting. A task that never gets a job is removed 5 minutes after it starts, with or without `Reuse`.
 The default runner does not reuse tasks.
 
 The stack parameter was called `ReuseIdleSeconds` before. When updating an existing stack
-set to this template, drop `ReuseIdleSeconds` and set `IdleLimit` to the same value in the
+set to this template, drop `ReuseIdleSeconds` and set `IdleLimit` on the runner stack to the same value in the
 same update, or CloudFormation rejects the unknown parameter.
 
 - After a job the task stops all other processes, resets the home and temporary

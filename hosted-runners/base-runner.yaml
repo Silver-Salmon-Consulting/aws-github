@@ -36,6 +36,7 @@ Metadata:
           - UseFargateSpot
           - MaxRunnerSeconds
           - Reuse
+          - IdleLimit
           - ManagedPolicyArns
     ParameterLabels:
       SsmPrefix:
@@ -48,6 +49,8 @@ Metadata:
         default: Use Fargate Spot
       Reuse:
         default: Let a task run more than one job
+      IdleLimit:
+        default: Seconds an idle reused task waits for the next job
       ManagedPolicyArns:
         default: Managed policies for the job's AWS permissions (blank = none)
 
@@ -138,8 +141,18 @@ Parameters:
     Default: "false"
     AllowedValues: ["true", "false"]
     Description: >-
-      "true" lets a task of this runner run more jobs, when the hosted-runners stack's
-      IdleLimit is set. Only for trusted workflows.
+      "true" lets a task of this runner run more than one job, and wait IdleLimit seconds
+      for the next. Only for trusted workflows. A task that never gets a job is removed
+      5 minutes after it starts, with or without Reuse.
+
+  IdleLimit:
+    Type: Number
+    Default: 30
+    MinValue: 1
+    MaxValue: 900
+    Description: >-
+      Seconds an idle task of this runner waits for the next job before it stops. Only
+      used when Reuse is "true".
 
   ManagedPolicyArns:
     Type: CommaDelimitedList
@@ -282,7 +295,7 @@ Resources:
       Type: String
       Description: !Sub "Runner ${Label}"
       Value: !Sub
-        - '{"label":"${Label}","taskDefinition":"${TaskDefinition}","arch":"${Arch}","spot":${UseFargateSpot},"reuse":${Reuse}}'
+        - '{"label":"${Label}","taskDefinition":"${TaskDefinition}","arch":"${Arch}","spot":${UseFargateSpot},"reuse":${Reuse},"idle-limit":${IdleLimit}}'
         - Arch: !If [IsArm, arm64, x64]
 
 Outputs:

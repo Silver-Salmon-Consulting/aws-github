@@ -321,7 +321,7 @@ jobs:
           push: true
           tags: localhost:5000/gha-aws-fargate-runner:build
           cache-from: type=gha,scope=ubuntu-${{ matrix.arch }}
-          cache-to: type=gha,scope=ubuntu-${{ matrix.arch }},mode=max,ignore-error=true
+          cache-to: ${{ github.ref == 'refs/heads/main' && format('type=gha,scope=ubuntu-{0},mode=max,ignore-error=true', matrix.arch) || '' }}
 
       - name: Build the ubuntu image (gha-aws-fargate-runner) and push it to GHCR
         id: ubuntu
@@ -352,7 +352,7 @@ jobs:
           provenance: false
           outputs: ${{ format(env.PUSH_BY_DIGEST, '-playwright') }}
           cache-from: type=gha,scope=playwright-${{ matrix.arch }}
-          cache-to: type=gha,scope=playwright-${{ matrix.arch }},mode=max,ignore-error=true
+          cache-to: ${{ github.ref == 'refs/heads/main' && format('type=gha,scope=playwright-{0},mode=max,ignore-error=true', matrix.arch) || '' }}
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
@@ -370,7 +370,7 @@ jobs:
           provenance: false
           outputs: ${{ format(env.PUSH_BY_DIGEST, '-claude') }}
           cache-from: type=gha,scope=claude-${{ matrix.arch }}
-          cache-to: type=gha,scope=claude-${{ matrix.arch }},mode=max,ignore-error=true
+          cache-to: ${{ github.ref == 'refs/heads/main' && format('type=gha,scope=claude-{0},mode=max,ignore-error=true', matrix.arch) || '' }}
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}

@@ -49,6 +49,16 @@ SOURCES = {
     "AWS_CLI_VERSION": lambda: [t["name"] for t in get("https://api.github.com/repos/aws/aws-cli/tags?per_page=100")],
     "GH_CLI_VERSION": lambda: releases("cli/cli"),
     "CLAUDE_CODE_VERSION": lambda: [get("https://registry.npmjs.org/@anthropic-ai/claude-code/latest")["version"]],
+    "GITHUB_MCP_SERVER_VERSION": lambda: releases("github/github-mcp-server"),
+}
+
+# A version that also sits in a template: name -> (file, pattern whose group 1 precedes the
+# version). CI checks the two agree (scripts/check-versions.sh).
+TEMPLATE_COPIES = {
+    "GITHUB_MCP_SERVER_VERSION": (
+        Path("runners/claude-code/claude-code.yaml"),
+        r"(ghcr\.io/github/github-mcp-server:v)[0-9.]+",
+    ),
 }
 
 
@@ -67,6 +77,12 @@ def main():
                 text = text[:match.start(1)] + latest + text[match.end(1):]
                 rows.append("| `%s` (%s) | %s | %s |" % (name, path.parent.name, current, latest))
                 changed = True
+                if name in TEMPLATE_COPIES:
+                    template, pattern = TEMPLATE_COPIES[name]
+                    body, count = re.subn(pattern, lambda m: m.group(1) + latest, template.read_bytes().decode())
+                    if count == 0:
+                        raise SystemExit("%s: no %s to update" % (template, name))
+                    template.write_bytes(body.encode())
         if changed:
             path.write_bytes(text.encode())
     if rows:

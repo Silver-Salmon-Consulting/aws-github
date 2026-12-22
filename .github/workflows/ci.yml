@@ -74,6 +74,9 @@ jobs:
       - name: Lint CloudFormation templates
         run: scripts/lint.sh
 
+      - name: Check that pinned versions agree
+        run: scripts/check-versions.sh
+
       - name: Test the runner Lambdas' GitHub App sign-in
         run: python hosted-runners/tests/app_token_test.py
 

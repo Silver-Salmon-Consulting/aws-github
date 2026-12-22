@@ -115,9 +115,10 @@ Parameters:
 
   McpImage:
     Type: String
-    Default: ghcr.io/github/github-mcp-server
+    Default: ghcr.io/github/github-mcp-server:v2.4.2
     Description: >-
-      The GitHub MCP server image. Append a version tag. Fargate pulls from ghcr.io
+      The GitHub MCP server image, pinned to a version tag that matches GITHUB_MCP_SERVER_VERSION
+      in versions.env (the weekly update changes both). Fargate pulls from ghcr.io
       without credentials, so the subnets need a route to the internet. The image must
       support the http subcommand and take the token from each request's Authorization
       header; check that for the version you pin.

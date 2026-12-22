@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Lint every CloudFormation template in the repo with cfn-lint.
-# Used locally and by CI (.github/workflows/validate-templates.yml).
+# Used locally and by CI (.github/workflows/ci.yml).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 

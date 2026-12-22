@@ -1,7 +1,15 @@
-name: Build runner images
+name: CI
 
-# Builds the images for the hosted-runners stack and publishes them to GHCR, each
-# one only when something it is made of changed:
+# One pipeline: validate the templates and tests first; only then work out which
+# runner images changed, and build and publish those.
+#
+# validate  lints every CloudFormation template (cfn-lint, which needs no AWS
+#           credentials) and runs the tests of the runner Lambdas. It runs on every
+#           push, pull request, tag, weekly run and manual run. Its job name,
+#           "validate", is the required check of the main branch ruleset.
+# changes   decides which images need building (see below).
+# build     builds and publishes the images for the hosted-runners stack to GHCR, each
+#           one only when something it is made of changed:
 #   runner-gha             runner-images/ubuntu-image
 #   runner-gha-playwright  runner-images/playwright-image, on top of runner-gha
 #   runner-gha-claude      runner-images/claude-code-image, on top of runner-gha
@@ -28,14 +36,9 @@ on:
     branches: [main]
     # Release tags. GitHub does not apply "paths" to tag pushes.
     tags: ["v*"]
-    paths: &paths
-      - hosted-runners/runner-images/**
-      - hosted-runners/tests/entrypoint-test.sh
-      - .github/workflows/build-runner-image.yml
   pull_request:
     # "labeled" starts the full build when "build-image" is added.
     types: [opened, synchronize, reopened, labeled]
-    paths: *paths
   schedule:
     - cron: "17 6 * * 1"
   workflow_dispatch:
@@ -45,11 +48,34 @@ permissions:
   packages: write
 
 concurrency:
-  group: runner-image-${{ github.ref }}
-  # A newer push to a pull request replaces the build of the older one.
+  group: ci-${{ github.ref }}
+  # A newer push to a pull request replaces the run of the older one.
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Install dev dependencies
+        run: pip install -r requirements-dev.txt
+
+      - name: Lint CloudFormation templates
+        run: scripts/lint.sh
+
+      - name: Test the runner Lambdas' GitHub App sign-in
+        run: python hosted-runners/tests/app_token_test.py
+
+      - name: Test how the runner Lambdas match jobs to runners
+        run: python hosted-runners/tests/runner_match_test.py
+
   # Decides which images need building. An image needs it when anything it is made of
   # changed since the comparison point: the base of a pull request, the previous commit
   # of main, or, for a tag, the commit the latest image was built from. The weekly run
@@ -57,6 +83,7 @@ jobs:
   # that is not here, a failure) means "build". A tag gives the images that need no
   # build the tag right here, in seconds.
   changes:
+    needs: validate
     runs-on: ubuntu-latest
     outputs:
       ubuntu: ${{ steps.changes.outputs.ubuntu }}
@@ -84,7 +111,7 @@ jobs:
           set -euo pipefail
           owner="${GITHUB_REPOSITORY_OWNER,,}"
           dir=hosted-runners/runner-images
-          workflow=.github/workflows/build-runner-image.yml
+          workflow=.github/workflows/ci.yml
 
           # The revision an image was built from, empty when there is none.
           revision_of() {
@@ -122,10 +149,10 @@ jobs:
           decide claude     runner-gha-claude     "$dir/claude-code-image" "$dir/ubuntu-image" "$dir/versions.env" "$workflow"
 
   build:
-    needs: changes
-    # Everything builds, also when "changes" failed to decide; a tag whose images were all
-    # given the tag needs no build.
-    if: ${{ !cancelled() && (needs.changes.outputs.ubuntu != 'false' || needs.changes.outputs.playwright != 'false' || needs.changes.outputs.claude != 'false') }}
+    needs: [validate, changes]
+    # Only when validate passed. Everything builds, also when "changes" failed to decide; a tag
+    # whose images were all given the tag, or a change that touches none of them, needs no build.
+    if: ${{ !cancelled() && needs.validate.result == 'success' && (needs.changes.outputs.ubuntu != 'false' || needs.changes.outputs.playwright != 'false' || needs.changes.outputs.claude != 'false') }}
     runs-on: ubuntu-latest
     services:
       registry:

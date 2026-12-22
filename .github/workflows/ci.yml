@@ -83,6 +83,7 @@ jobs:
   # that is not here, a failure) means "build". A tag gives the images that need no
   # build the tag right here, in seconds.
   changes:
+    name: Which images changed
     needs: validate
     runs-on: ubuntu-latest
     outputs:
@@ -90,19 +91,22 @@ jobs:
       playwright: ${{ steps.changes.outputs.playwright }}
       claude: ${{ steps.changes.outputs.claude }}
     steps:
-      - uses: actions/checkout@v5
+      - name: Check out the repository, with its history
+        uses: actions/checkout@v5
         with:
           fetch-depth: 0
 
-      - uses: docker/setup-buildx-action@v4
+      - name: Set up Docker Buildx, to inspect and retag images
+        uses: docker/setup-buildx-action@v4
 
-      - uses: docker/login-action@v4
+      - name: Log in to GHCR, to read the published images
+        uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ github.token }}
 
-      - name: Which images need building
+      - name: Decide which images need building (a tag retags the unchanged ones)
         id: changes
         env:
           EVENT: ${{ github.event_name }}
@@ -149,6 +153,7 @@ jobs:
           decide claude     runner-gha-claude     "$dir/claude-code-image" "$dir/ubuntu-image" "$dir/versions.env" "$workflow"
 
   build:
+    name: Build the images that changed
     needs: [validate, changes]
     # Only when validate passed. Everything builds, also when "changes" failed to decide; a tag
     # whose images were all given the tag, or a change that touches none of them, needs no build.
@@ -170,7 +175,8 @@ jobs:
       # Without the label a pull request builds for amd64 only.
       PLATFORMS: ${{ (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'build-image')) && 'linux/amd64,linux/arm64' || 'linux/amd64' }}
     steps:
-      - uses: actions/checkout@v5
+      - name: Check out the repository
+        uses: actions/checkout@v5
 
       - name: Resolve image tags and versions
         id: meta
@@ -212,22 +218,26 @@ jobs:
             echo "ubuntu_ref=$image:latest" >> "$GITHUB_OUTPUT"
           fi
 
-      - uses: docker/setup-qemu-action@v4
+      - name: Set up QEMU, for the arm64 builds
+        uses: docker/setup-qemu-action@v4
         if: env.FULL == 'true'
-      - uses: docker/setup-buildx-action@v4
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
         with:
           # Lets the builds reach the registry service on localhost:5000.
           driver-opts: network=host
 
       # Also read-only runs log in: playwright and claude may be built on a published image.
-      - uses: docker/login-action@v4
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ github.token }}
 
       # Nothing is published unless the runner supervisor behaves in the image.
-      - uses: docker/build-push-action@v7
+      - name: Build the ubuntu image for amd64, to test the supervisor
+        uses: docker/build-push-action@v7
         if: env.UBUNTU == 'true'
         with:
           context: hosted-runners/runner-images/ubuntu-image
@@ -250,7 +260,8 @@ jobs:
 
       # The playwright and claude images are built on the ubuntu image, which they find
       # in this registry; the push to GHCR below reuses these layers.
-      - uses: docker/build-push-action@v7
+      - name: Build the ubuntu image for both architectures and push it to the local registry
+        uses: docker/build-push-action@v7
         if: env.UBUNTU == 'true'
         with:
           context: hosted-runners/runner-images/ubuntu-image
@@ -260,7 +271,8 @@ jobs:
           push: true
           tags: localhost:5000/runner-gha:build
 
-      - uses: docker/build-push-action@v7
+      - name: Build the ubuntu image (runner-gha) and publish it to GHCR
+        uses: docker/build-push-action@v7
         if: env.UBUNTU == 'true' && env.FULL == 'true'
         with:
           context: hosted-runners/runner-images/ubuntu-image
@@ -273,7 +285,8 @@ jobs:
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
 
-      - uses: docker/build-push-action@v7
+      - name: Build the playwright image (runner-gha-playwright)
+        uses: docker/build-push-action@v7
         if: env.PLAYWRIGHT == 'true'
         with:
           context: hosted-runners/runner-images/playwright-image
@@ -287,7 +300,8 @@ jobs:
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
 
-      - uses: docker/build-push-action@v7
+      - name: Build the claude-code image (runner-gha-claude)
+        uses: docker/build-push-action@v7
         if: env.CLAUDE == 'true'
         with:
           context: hosted-runners/runner-images/claude-code-image

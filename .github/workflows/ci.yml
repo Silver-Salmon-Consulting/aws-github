@@ -294,6 +294,7 @@ jobs:
           build-args: ${{ needs.plan.outputs.build_args }}
           load: true
           tags: runner-test
+          cache-from: type=gha,scope=ubuntu-${{ matrix.arch }}
 
       - name: Test the runner supervisor
         if: env.UBUNTU == 'true' && matrix.arch == 'amd64'
@@ -319,6 +320,8 @@ jobs:
           provenance: false
           push: true
           tags: localhost:5000/gha-aws-fargate-runner:build
+          cache-from: type=gha,scope=ubuntu-${{ matrix.arch }}
+          cache-to: type=gha,scope=ubuntu-${{ matrix.arch }},mode=max,ignore-error=true
 
       - name: Build the ubuntu image (gha-aws-fargate-runner) and push it to GHCR
         id: ubuntu
@@ -331,6 +334,7 @@ jobs:
           build-args: ${{ needs.plan.outputs.build_args }}
           provenance: false
           outputs: ${{ format(env.PUSH_BY_DIGEST, '') }}
+          cache-from: type=gha,scope=ubuntu-${{ matrix.arch }}
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
@@ -347,6 +351,8 @@ jobs:
             UBUNTU_IMAGE=${{ steps.base.outputs.ubuntu_ref }}
           provenance: false
           outputs: ${{ format(env.PUSH_BY_DIGEST, '-playwright') }}
+          cache-from: type=gha,scope=playwright-${{ matrix.arch }}
+          cache-to: type=gha,scope=playwright-${{ matrix.arch }},mode=max,ignore-error=true
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
@@ -363,6 +369,8 @@ jobs:
             UBUNTU_IMAGE=${{ steps.base.outputs.ubuntu_ref }}
           provenance: false
           outputs: ${{ format(env.PUSH_BY_DIGEST, '-claude') }}
+          cache-from: type=gha,scope=claude-${{ matrix.arch }}
+          cache-to: type=gha,scope=claude-${{ matrix.arch }},mode=max,ignore-error=true
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}

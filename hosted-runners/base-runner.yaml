@@ -228,15 +228,20 @@ Resources:
       # The runner supervisor calls the hosted-runners stack's reuse Lambda to remove an
       # idle or finished runner, and with Reuse to get its next registration. Every task
       # needs this, whether or not Reuse is on. Job steps share this role, so that Lambda
-      # checks every request.
+      # checks every request. The Lambda is found by the tag the hosted-runners stack puts on
+      # it, not by its ARN: an ARN read from SSM here would stay as it was when this role was
+      # made, even after the Lambda is replaced.
       Policies:
-        - PolicyName: reuse
+        - PolicyName: reuse-lambda
           PolicyDocument:
             Version: "2012-10-17"
             Statement:
               - Effect: Allow
                 Action: lambda:InvokeFunction
-                Resource: !Sub "{{resolve:ssm:${SsmPrefix}/infra/reuse-function-arn}}"
+                Resource: !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:*"
+                Condition:
+                  StringEquals:
+                    "aws:ResourceTag/gha-runners-prefix": !Ref SsmPrefix
 
   TaskDefinition:
     Type: AWS::ECS::TaskDefinition

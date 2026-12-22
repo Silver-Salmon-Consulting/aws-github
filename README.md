@@ -42,8 +42,7 @@ aws cloudformation deploy \
   --template-file hosted-runners/fargate-runners.yaml \
   --stack-name gha-fargate-runner --capabilities CAPABILITY_IAM \
   --parameter-overrides GitHubOrg=my-org GitHubRepo=my-repo \
-      GitHubPat=<token> DefaultLabel=silversalmon-gh-generic \
-      DefaultImage=ghcr.io/silver-salmon-consulting/gha-aws-fargate-runner:latest
+      GitHubPat=<token> DefaultLabel=silversalmon-gh-generic
 
 # 1b. More runners, one stack each (see "Runners" below)
 aws cloudformation deploy \
@@ -51,9 +50,11 @@ aws cloudformation deploy \
   --stack-name gha-fargate-runner-small \
   --parameter-overrides SsmPrefix=<RunnerSsmPrefix output> Label=my-small Cpu=1024 Memory=4096
 
-# 2. Runner image: either deploy with the published one, built by the
-#    "Build runner images" workflow (no Docker or ECR needed):
+# 2. Runner image: DefaultImage is the published image, built by the
+#    "Build runner images" workflow (no Docker or ECR needed), unless you set it:
 #      DefaultImage=ghcr.io/silver-salmon-consulting/gha-aws-fargate-runner:latest
+#    (the package must be public, so Fargate can pull it). Set DefaultImage to
+#    blank to use the stack's ECR repository instead.
 #    A pull request that changes the image publishes it as :pr<number>
 #    instead, for trying changes before merging, once it has the label
 #    build-image (without it the workflow builds and tests only the amd64
@@ -66,7 +67,7 @@ aws cloudformation deploy \
 #    Node.js and Playwright's Chromium. For jobs that send Claude a prompt,
 #    gha-aws-fargate-runner-claude adds Node.js and the Claude Code CLI; the job passes
 #    ANTHROPIC_API_KEY or CLAUDE_CODE_OAUTH_TOKEN from a GitHub secret.
-#    or build your own and push it (outputs: RunnerRepositoryUri):
+#    or, with DefaultImage blank, build your own and push it (outputs: RunnerRepositoryUri):
 cd hosted-runners/runner-images/ubuntu-image
 aws ecr get-login-password | docker login --username AWS --password-stdin <repo-uri-host>
 docker buildx build --platform linux/amd64 -t <RunnerRepositoryUri>:latest --push .
@@ -88,7 +89,7 @@ docker buildx build --platform linux/amd64 -t <RunnerRepositoryUri>:latest --pus
 | `AlarmEmail` | blank | Email address told when the scale-up Lambda fails; blank = no alarm |
 | `RunnerGroupId` | `1` | Runner group (org runners) |
 | `DefaultLabel` | `gha-default` | The `runs-on` label of the default runner this stack installs; see [Runners](#runners) |
-| `DefaultImage` | blank | The base runner image, also the default of runner stacks; blank = the stack's ECR repository `:latest` |
+| `DefaultImage` | `ghcr.io/silver-salmon-consulting/gha-aws-fargate-runner:latest` | The base runner image, also the default of runner stacks; blank = the stack's ECR repository `:latest` |
 | `DefaultCpu`, `DefaultMemory` | `2048`, `8192` | Size of the default runner (Fargate allows only some combinations) |
 | `CpuArchitecture` | `X86_64` | `X86_64` or `ARM64` for the default runner (must match the image) |
 | `EphemeralStorageGiB` | `30` | Task disk of the default runner |

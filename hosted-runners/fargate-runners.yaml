@@ -160,12 +160,12 @@ Parameters:
 
   DefaultImage:
     Type: String
-    Default: ""
+    Default: "ghcr.io/silver-salmon-consulting/gha-aws-fargate-runner:latest"
     Description: >-
       Full image URI of the base runner image (see runner-images/ubuntu-image/Dockerfile), the
       default for the default runner and for runner stacks that leave their image
-      blank. Leave blank to use <stack ECR repository>:latest, which you must push
-      before the first job runs (the repository URI is in the stack outputs).
+      blank. The default is the image the aws-github CI publishes to GHCR (it must be public,
+      so Fargate can pull it). Set it blank to use <stack ECR repository>:latest instead, which you must push before the first job runs (the repository URI is in the stack outputs).
 
   DefaultCpu:
     Type: String

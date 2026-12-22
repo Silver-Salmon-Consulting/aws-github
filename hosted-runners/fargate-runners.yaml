@@ -189,14 +189,21 @@ Parameters:
     Type: String
     Default: "2048"
     AllowedValues: ["256", "512", "1024", "2048", "4096", "8192", "16384"]
-    Description: Fargate CPU units of the default runner.
+    Description: >-
+      Fargate CPU units of the default runner: 256 (0.25 vCPU), 512, 1024 (1 vCPU), 2048,
+      4096, 8192 or 16384 (16 vCPU). The memory has to be an amount Fargate allows for the
+      CPU; see DefaultMemory.
 
   DefaultMemory:
     Type: Number
     Default: 8192
     MinValue: 512
     MaxValue: 122880
-    Description: Memory in MiB of the default runner. Fargate allows only some combinations with DefaultCpu.
+    Description: >-
+      Memory in MiB of the default runner. Fargate allows only these amounts for each DefaultCpu, and the stack
+      refuses the others: 256 = 512, 1024 or 2048; 512 = 1024 to 4096; 1024 = 2048 to
+      8192; 2048 = 4096 to 16384; 4096 = 8192 to 30720 (all in steps of 1024); 8192 =
+      16384 to 61440 in steps of 4096; 16384 = 32768 to 122880 in steps of 8192.
 
   CpuArchitecture:
     Type: String
@@ -211,7 +218,12 @@ Parameters:
     Default: 30
     MinValue: 21
     MaxValue: 200
-    Description: Task ephemeral storage in GiB (work directory, checkouts, caches) of the default runner.
+    Description: >-
+      Task ephemeral storage in GiB of the default runner, 21 to 200 (Fargate includes 20). It holds the image
+      layers, the work directory and checkouts, dependencies, caches and test artifacts.
+      30 is enough for ordinary jobs on the ubuntu image; use 50 or more for the
+      Playwright image, large dependency installs or many artifacts. Jobs that fail with
+      "No space left on device" need more.
 
   UseFargateSpot:
     Type: String
@@ -322,6 +334,42 @@ Rules:
     Assertions:
       - Assert: !And [!Not [!Equals [!Ref GitHubAppId, ""]], !Not [!Equals [!Ref GitHubAppInstallationId, ""]]]
         AssertDescription: A GitHub App private key needs GitHubAppId and GitHubAppInstallationId too.
+
+  CpuMemory256:
+    RuleCondition: !Equals [!Ref DefaultCpu, "256"]
+    Assertions:
+      - Assert: !Contains [["512", "1024", "2048"], !Ref DefaultMemory]
+        AssertDescription: Fargate allows only 512-2048 MiB of memory with 256 DefaultCpu units (512, 1024 or 2048).
+  CpuMemory512:
+    RuleCondition: !Equals [!Ref DefaultCpu, "512"]
+    Assertions:
+      - Assert: !Contains [["1024", "2048", "3072", "4096"], !Ref DefaultMemory]
+        AssertDescription: Fargate allows only 1024-4096 MiB of memory with 512 DefaultCpu units (in steps of 1024).
+  CpuMemory1024:
+    RuleCondition: !Equals [!Ref DefaultCpu, "1024"]
+    Assertions:
+      - Assert: !Contains [["2048", "3072", "4096", "5120", "6144", "7168", "8192"], !Ref DefaultMemory]
+        AssertDescription: Fargate allows only 2048-8192 MiB of memory with 1024 DefaultCpu units (in steps of 1024).
+  CpuMemory2048:
+    RuleCondition: !Equals [!Ref DefaultCpu, "2048"]
+    Assertions:
+      - Assert: !Contains [["4096", "5120", "6144", "7168", "8192", "9216", "10240", "11264", "12288", "13312", "14336", "15360", "16384"], !Ref DefaultMemory]
+        AssertDescription: Fargate allows only 4096-16384 MiB of memory with 2048 DefaultCpu units (in steps of 1024).
+  CpuMemory4096:
+    RuleCondition: !Equals [!Ref DefaultCpu, "4096"]
+    Assertions:
+      - Assert: !Contains [["8192", "9216", "10240", "11264", "12288", "13312", "14336", "15360", "16384", "17408", "18432", "19456", "20480", "21504", "22528", "23552", "24576", "25600", "26624", "27648", "28672", "29696", "30720"], !Ref DefaultMemory]
+        AssertDescription: Fargate allows only 8192-30720 MiB of memory with 4096 DefaultCpu units (in steps of 1024).
+  CpuMemory8192:
+    RuleCondition: !Equals [!Ref DefaultCpu, "8192"]
+    Assertions:
+      - Assert: !Contains [["16384", "20480", "24576", "28672", "32768", "36864", "40960", "45056", "49152", "53248", "57344", "61440"], !Ref DefaultMemory]
+        AssertDescription: Fargate allows only 16384-61440 MiB of memory with 8192 DefaultCpu units (in steps of 4096).
+  CpuMemory16384:
+    RuleCondition: !Equals [!Ref DefaultCpu, "16384"]
+    Assertions:
+      - Assert: !Contains [["32768", "40960", "49152", "57344", "65536", "73728", "81920", "90112", "98304", "106496", "114688", "122880"], !Ref DefaultMemory]
+        AssertDescription: Fargate allows only 32768-122880 MiB of memory with 16384 DefaultCpu units (in steps of 8192).
 
 # ---------------------------------------------------------------------------
 # Conditions

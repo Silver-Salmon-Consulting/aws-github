@@ -90,21 +90,33 @@ Parameters:
     Type: String
     Default: "2048"
     AllowedValues: ["256", "512", "1024", "2048", "4096", "8192", "16384"]
-    Description: Fargate CPU units.
+    Description: >-
+      Fargate CPU units: 256 (0.25 vCPU), 512, 1024 (1 vCPU), 2048, 4096, 8192 or
+      16384 (16 vCPU). The memory has to be an amount Fargate allows for the CPU; see
+      the memory parameter.
 
   Memory:
     Type: Number
     Default: 8192
     MinValue: 512
     MaxValue: 122880
-    Description: Memory in MiB. Fargate allows only some combinations with Cpu; ECS refuses the others.
+    Description: >-
+      Memory in MiB. Fargate allows only these amounts for each Cpu, and the stack
+      refuses the others: 256 = 512, 1024 or 2048; 512 = 1024 to 4096; 1024 = 2048 to
+      8192; 2048 = 4096 to 16384; 4096 = 8192 to 30720 (all in steps of 1024); 8192 =
+      16384 to 61440 in steps of 4096; 16384 = 32768 to 122880 in steps of 8192.
 
   EphemeralStorageGiB:
     Type: Number
     Default: 30
     MinValue: 21
     MaxValue: 200
-    Description: Task ephemeral storage in GiB (work directory, checkouts, caches).
+    Description: >-
+      Task ephemeral storage in GiB, 21 to 200 (Fargate includes 20). It holds the image
+      layers, the work directory and checkouts, dependencies, caches and test artifacts.
+      30 is enough for ordinary jobs on the ubuntu image; use 50 or more for the
+      Playwright image, large dependency installs or many artifacts. Jobs that fail with
+      "No space left on device" need more.
 
   UseFargateSpot:
     Type: String
@@ -146,6 +158,46 @@ Parameters:
       Managed policies attached to this runner's role, which is what its jobs can do in
       AWS (comma-separated ARNs). Blank = none. The stack creates the role itself, under
       the path <SsmPrefix>/, which is what the scale-up Lambda may pass.
+
+# ---------------------------------------------------------------------------
+# Rules
+# ---------------------------------------------------------------------------
+Rules:
+  CpuMemory256:
+    RuleCondition: !Equals [!Ref Cpu, "256"]
+    Assertions:
+      - Assert: !Contains [["512", "1024", "2048"], !Ref Memory]
+        AssertDescription: Fargate allows only 512-2048 MiB of memory with 256 CPU units (512, 1024 or 2048).
+  CpuMemory512:
+    RuleCondition: !Equals [!Ref Cpu, "512"]
+    Assertions:
+      - Assert: !Contains [["1024", "2048", "3072", "4096"], !Ref Memory]
+        AssertDescription: Fargate allows only 1024-4096 MiB of memory with 512 CPU units (in steps of 1024).
+  CpuMemory1024:
+    RuleCondition: !Equals [!Ref Cpu, "1024"]
+    Assertions:
+      - Assert: !Contains [["2048", "3072", "4096", "5120", "6144", "7168", "8192"], !Ref Memory]
+        AssertDescription: Fargate allows only 2048-8192 MiB of memory with 1024 CPU units (in steps of 1024).
+  CpuMemory2048:
+    RuleCondition: !Equals [!Ref Cpu, "2048"]
+    Assertions:
+      - Assert: !Contains [["4096", "5120", "6144", "7168", "8192", "9216", "10240", "11264", "12288", "13312", "14336", "15360", "16384"], !Ref Memory]
+        AssertDescription: Fargate allows only 4096-16384 MiB of memory with 2048 CPU units (in steps of 1024).
+  CpuMemory4096:
+    RuleCondition: !Equals [!Ref Cpu, "4096"]
+    Assertions:
+      - Assert: !Contains [["8192", "9216", "10240", "11264", "12288", "13312", "14336", "15360", "16384", "17408", "18432", "19456", "20480", "21504", "22528", "23552", "24576", "25600", "26624", "27648", "28672", "29696", "30720"], !Ref Memory]
+        AssertDescription: Fargate allows only 8192-30720 MiB of memory with 4096 CPU units (in steps of 1024).
+  CpuMemory8192:
+    RuleCondition: !Equals [!Ref Cpu, "8192"]
+    Assertions:
+      - Assert: !Contains [["16384", "20480", "24576", "28672", "32768", "36864", "40960", "45056", "49152", "53248", "57344", "61440"], !Ref Memory]
+        AssertDescription: Fargate allows only 16384-61440 MiB of memory with 8192 CPU units (in steps of 4096).
+  CpuMemory16384:
+    RuleCondition: !Equals [!Ref Cpu, "16384"]
+    Assertions:
+      - Assert: !Contains [["32768", "40960", "49152", "57344", "65536", "73728", "81920", "90112", "98304", "106496", "114688", "122880"], !Ref Memory]
+        AssertDescription: Fargate allows only 32768-122880 MiB of memory with 16384 CPU units (in steps of 8192).
 
 # ---------------------------------------------------------------------------
 # Conditions

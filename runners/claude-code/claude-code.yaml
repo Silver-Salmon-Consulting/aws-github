@@ -20,7 +20,11 @@ Description: >-
 #   3. The sidecar holds no credential. It uses the token each request brings, so Claude
 #      can do what the token allows and nothing more. McpReadOnly and McpToolsets narrow
 #      that further, whatever the token allows.
-# Claude runs on Bedrock through the task role, so there is no Anthropic API key to store.
+# Claude signs in one of two ways. With BedrockModelArns the task role calls Bedrock and no
+# key is stored. With it blank, the workflow supplies CLAUDE_CODE_OAUTH_TOKEN (or, to keep it
+# out of the task overrides, CLAUDE_OAUTH_PARAMETER, a SecureString the entrypoint reads and
+# deletes). A workflow may also pass the GitHub token itself as CLAUDE_GH_TOKEN, a PAT for
+# example, though an override is visible in DescribeTasks and CloudTrail.
 
 # ---------------------------------------------------------------------------
 # Metadata
@@ -93,10 +97,13 @@ Parameters:
 
   BedrockModelArns:
     Type: CommaDelimitedList
+    Default: ""
     Description: >-
       ARNs the task role may bedrock:InvokeModel on, comma-separated: the inference
       profile Claude uses and the foundation models behind it (a cross-region profile
       needs the model in each of its regions, so wildcards in the region are normal).
+      BLANK = no Bedrock: Claude signs in with CLAUDE_CODE_OAUTH_TOKEN, which the workflow
+      supplies (a run that has none stops with an error).
 
   TokenPrefix:
     Type: String
@@ -191,6 +198,7 @@ Rules:
 # ---------------------------------------------------------------------------
 Conditions:
   McpIsReadOnly: !Equals [!Ref McpReadOnly, "true"]
+  UseBedrock: !Not [!Equals [!Join ["", !Ref BedrockModelArns], ""]]
 
 Resources:
   # What Claude can do in AWS: call Bedrock, and read (then delete) its own run's token
@@ -206,15 +214,19 @@ Resources:
             Principal: { Service: ecs-tasks.amazonaws.com }
             Action: sts:AssumeRole
       Policies:
-        - PolicyName: bedrock
-          PolicyDocument:
-            Version: "2012-10-17"
-            Statement:
-              - Effect: Allow
-                Action:
-                  - bedrock:InvokeModel
-                  - bedrock:InvokeModelWithResponseStream
-                Resource: !Ref BedrockModelArns
+        # Only with BedrockModelArns: an empty Resource list would be invalid.
+        - !If
+          - UseBedrock
+          - PolicyName: bedrock
+            PolicyDocument:
+              Version: "2012-10-17"
+              Statement:
+                - Effect: Allow
+                  Action:
+                    - bedrock:InvokeModel
+                    - bedrock:InvokeModelWithResponseStream
+                  Resource: !Ref BedrockModelArns
+          - !Ref AWS::NoValue
         - PolicyName: run-token
           PolicyDocument:
             Version: "2012-10-17"
@@ -250,8 +262,11 @@ Resources:
             - ContainerName: github-mcp
               Condition: START
           Environment:
-            - Name: CLAUDE_CODE_USE_BEDROCK
-              Value: "1"
+            - !If
+              - UseBedrock
+              - Name: CLAUDE_CODE_USE_BEDROCK
+                Value: "1"
+              - !Ref AWS::NoValue
             - Name: AWS_REGION
               Value: !Ref AWS::Region
             - Name: GITHUB_MCP_URL

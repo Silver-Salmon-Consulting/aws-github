@@ -47,7 +47,7 @@ aws cloudformation deploy \
 # 1b. More runners, one stack each (see "Runners" below)
 aws cloudformation deploy \
   --template-file hosted-runners/base-runner.yaml \
-  --stack-name gha-fargate-runner-small \
+  --stack-name gha-fargate-runner-small --capabilities CAPABILITY_IAM \
   --parameter-overrides SsmPrefix=<RunnerSsmPrefix output> Label=my-small Cpu=1024 Memory=4096
 
 # 2. Runner image: DefaultImage is the published image, built by the
@@ -151,7 +151,7 @@ Lambdas              --read every  /gha-runner/<name>/runner/*  (kept for a minu
 for f in "small 1024 4096" "medium 2048 8192" "large 4096 16384"; do
   set -- $f
   aws cloudformation deploy --template-file hosted-runners/base-runner.yaml \
-    --stack-name gha-fargate-runner-$1 \
+    --stack-name gha-fargate-runner-$1 --capabilities CAPABILITY_IAM \
     --parameter-overrides SsmPrefix=/gha-runner/gha-fargate-runner Label=maa-$1 Cpu=$2 Memory=$3
 done
 ```
@@ -159,7 +159,7 @@ done
 The runner stack takes only the hosted-runners stack's `RunnerSsmPrefix` output as `SsmPrefix`.
 Its other parameters: `Label`, `Image` (blank = the hosted-runners stack's base image),
 `CpuArchitecture`, `Cpu`, `Memory`, `EphemeralStorageGiB`, `UseFargateSpot`,
-`MaxRunnerSeconds`, `Reuse`, `IdleLimit` and an optional `TaskRoleArn`. It also works as a
+`MaxRunnerSeconds`, `Reuse`, `IdleLimit` and `ManagedPolicyArns`. It also works as a
 StackSet template, one stack instance per runner.
 
 - A job names one runner label, for example `runs-on: maa-large`. A job naming two
@@ -173,8 +173,11 @@ StackSet template, one stack instance per runner.
   parameter; the Lambdas see it within a minute. Deleting the stack removes the
   runner. The hosted-runners stack keeps working with the runners that are left, and
   nothing stops you deleting the hosted-runners stack while runner stacks still use its roles.
-- A runner stack's `TaskRoleArn` must be a role under the path
-  `/gha-runner/<RunnerName>/`, the only roles the scale-up Lambda may pass.
+- Each runner stack creates its own task role (the AWS permissions its jobs get), under the
+  path `/gha-runner/<RunnerName>/`, the only roles the scale-up Lambda may pass. It starts
+  with no permissions: give it managed policies with `ManagedPolicyArns` (comma-separated
+  ARNs). Deploying a runner stack
+  needs `CAPABILITY_IAM`.
 - Runners share `MaxRunners` and the account's Fargate vCPU quota.
 - The Lambda logs say why a job was not picked up: no matching runner, or a runner
   parameter that is not valid (it is skipped). A moving tag such as `:latest` is pulled

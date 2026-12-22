@@ -234,7 +234,7 @@ Parameters:
     Type: String
     Default: ""
     Description: >-
-      Optional IAM managed policy ARN attached to the shared task role, i.e. the
+      Optional IAM managed policy ARN attached to the default runner's task role, i.e. the
       AWS permissions your workflow jobs get (the role has none by default). The
       default runner and every runner stack that does not name a role of its own
       use this role.
@@ -693,12 +693,17 @@ Resources:
       Type: String
       Value: !GetAtt TaskExecutionRole.Arn
 
-  InfraTaskRoleParameter:
+  # Runner stacks that turn on Reuse let their task role invoke this Lambda. When reuse is
+  # off (IdleLimit 0) it names a function that does not exist, so that grant is harmless.
+  InfraReuseFunctionParameter:
     Type: AWS::SSM::Parameter
     Properties:
-      Name: !Sub "/gha-runner/${RunnerName}/infra/task-role-arn"
+      Name: !Sub "/gha-runner/${RunnerName}/infra/reuse-function-arn"
       Type: String
-      Value: !GetAtt TaskRole.Arn
+      Value: !If
+        - ReuseEnabled
+        - !GetAtt ReuseFunction.Arn
+        - !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:none"
 
   InfraLogGroupParameter:
     Type: AWS::SSM::Parameter
@@ -1226,7 +1231,7 @@ Resources:
                 Resource:
                   - !GetAtt TaskExecutionRole.Arn
                   - !GetAtt TaskRole.Arn
-                  # Task roles of runner stacks that bring their own (path /gha-runner/<RunnerName>/).
+                  # Task roles of runner stacks: each makes its own, under the path /gha-runner/<RunnerName>/
                   - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/gha-runner/${RunnerName}/*"
                 Condition:
                   StringEquals:

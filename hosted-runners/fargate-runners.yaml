@@ -743,9 +743,9 @@ Resources:
     Type: AWS::SSM::Parameter
     Properties:
       Name: !Sub "${SsmPrefix}/infra/reuse-function-arn"
-      Value: !If
-
+      Type: String
       Value: !GetAtt ReuseFunction.Arn
+
   InfraLogGroupParameter:
     Type: AWS::SSM::Parameter
     Properties:

@@ -5,6 +5,7 @@
 # one-time config in RUNNER_JIT_CONFIG. A JIT runner accepts a single job and
 # GitHub removes it automatically afterwards.
 #
+# Without REUSE_FUNCTION the task runs that one job and exits.
 # The hosted-runners stack also sets REUSE_FUNCTION (a task of an older stack may not), and
 # then this script:
 #   - gives up a runner that gets no job in REUSE_IDLE_SECONDS. It never just

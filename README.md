@@ -190,14 +190,14 @@ re-run those jobs. The parameter `ContainerImage` is now `DefaultImage`.
 
 ### Reusing runners
 
-By default every job gets a new task. To skip the start-up time, set
-`IdleLimit` (try `30` to `60`) and set `Reuse` to `true` on a runner stack. A runner can wait for
-longer or shorter than the stack's `IdleLimit` with its own `IdleLimit` parameter, in seconds (1 to 900).
-The wait for the first job of a new task is separate and unchanged.
+By default every job gets a new task. To skip the start-up time,
+set `Reuse` to `true` on a runner stack, and `IdleLimit` (try `30` to `60`) to how long a task waits for
+the next job. Each runner stack decides this for its own runner; the hosted-runners stack has no
+reuse setting. A task that never gets a job is removed 5 minutes after it starts, with or without `Reuse`.
 The default runner does not reuse tasks.
 
 The stack parameter was called `ReuseIdleSeconds` before. When updating an existing stack
-set to this template, drop `ReuseIdleSeconds` and set `IdleLimit` to the same value in the
+set to this template, drop `ReuseIdleSeconds` and set `IdleLimit` on the runner stack to the same value in the
 same update, or CloudFormation rejects the unknown parameter.
 
 - After a job the task stops all other processes, resets the home and temporary

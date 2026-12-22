@@ -50,7 +50,7 @@ Metadata:
       Reuse:
         default: Let a task run more than one job
       IdleLimit:
-        default: Seconds an idle reused runner waits (0 = the hosted-runners stack's IdleLimit)
+        default: Seconds an idle reused task waits for the next job
       ManagedPolicyArns:
         default: Managed policies for the job's AWS permissions (blank = none)
 
@@ -141,17 +141,18 @@ Parameters:
     Default: "false"
     AllowedValues: ["true", "false"]
     Description: >-
-      "true" lets a task of this runner run more jobs, when the hosted-runners stack's
-      IdleLimit is set. Only for trusted workflows.
+      "true" lets a task of this runner run more than one job, and wait IdleLimit seconds
+      for the next. Only for trusted workflows. A task that never gets a job is removed
+      5 minutes after it starts, with or without Reuse.
 
   IdleLimit:
     Type: Number
-    Default: 0
-    MinValue: 0
+    Default: 30
+    MinValue: 1
     MaxValue: 900
     Description: >-
-      Seconds an idle reused task of this runner waits for the next job. 0 = the
-      hosted-runners stack's IdleLimit. Has no effect unless Reuse is "true".
+      Seconds an idle task of this runner waits for the next job before it stops. Only
+      used when Reuse is "true".
 
   ManagedPolicyArns:
     Type: CommaDelimitedList
@@ -209,7 +210,6 @@ Conditions:
   UseDefaultImage: !Equals [!Ref Image, ""]
   HasManagedPolicies: !Not [!Equals [!Join ["", !Ref ManagedPolicyArns], ""]]
   ReuseRequested: !Equals [!Ref Reuse, "true"]
-  HasIdleLimit: !Not [!Equals [!Ref IdleLimit, "0"]]
 
 Resources:
   # What the jobs of this runner can do in AWS. It sits under the path <SsmPrefix>/, the
@@ -294,14 +294,9 @@ Resources:
       Name: !Sub "${SsmPrefix}/runner/${Label}"
       Type: String
       Description: !Sub "Runner ${Label}"
-      Value: !If
-        - HasIdleLimit
-        - !Sub
-          - '{"label":"${Label}","taskDefinition":"${TaskDefinition}","arch":"${Arch}","spot":${UseFargateSpot},"reuse":${Reuse},"idle-limit":${IdleLimit}}'
-          - Arch: !If [IsArm, arm64, x64]
-        - !Sub
-          - '{"label":"${Label}","taskDefinition":"${TaskDefinition}","arch":"${Arch}","spot":${UseFargateSpot},"reuse":${Reuse}}'
-          - Arch: !If [IsArm, arm64, x64]
+      Value: !Sub
+        - '{"label":"${Label}","taskDefinition":"${TaskDefinition}","arch":"${Arch}","spot":${UseFargateSpot},"reuse":${Reuse},"idle-limit":${IdleLimit}}'
+        - Arch: !If [IsArm, arm64, x64]
 
 Outputs:
   TaskRoleArn:

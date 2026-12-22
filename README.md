@@ -42,7 +42,7 @@ aws cloudformation deploy \
   --template-file hosted-runners/fargate-runners.yaml \
   --stack-name gha-fargate-runner --capabilities CAPABILITY_IAM \
   --parameter-overrides GitHubOrg=my-org GitHubRepo=my-repo \
-      RunnerName=gha-fargate-runner GitHubPat=<token> DefaultLabel=silversalmon-gh-generic
+      SsmPrefix=/gha-runner/gha-fargate-runner GitHubPat=<token> DefaultLabel=silversalmon-gh-generic
 
 # 1b. More runners, one stack each (see "Runners" below)
 aws cloudformation deploy \
@@ -82,7 +82,7 @@ docker buildx build --platform linux/amd64 -t <RunnerRepositoryUri>:latest --pus
 
 | Parameter | Default | Purpose |
 |---|---|---|
-| `RunnerName` | *(required)* | Names this set of runners: the SSM prefix is `/gha-runner/<RunnerName>` (the `RunnerSsmPrefix` output), and it starts the task definition family names. Not tied to the stack name. To keep the names of a stack deployed before this parameter existed, pass the old stack name |
+| `SsmPrefix` | *(required)* | Where this set of runners is registered in SSM, and the IAM path of the runners' task roles: any path, such as `/gha-runner/my-runners` (also the `RunnerSsmPrefix` output). Runner stacks take the same value. Independent of the stack name |
 | `GitHubOrg` | *(required)* | Organization or user |
 | `GitHubRepo` | blank | Repository name; blank = organization-level runners |
 | `GitHubPat` | blank | Token for the scale-up and reuse Lambdas (fine-grained: repo "Administration: write" + "Actions: read", or org "Self-hosted runners: write"). Give this or a GitHub App; see [GitHub App credentials](#github-app-credentials) |
@@ -141,10 +141,10 @@ The hosted-runners stack installs one, the **default runner** (`DefaultLabel`, `
 without touching the hosted-runners stack, and the hosted-runners stack has no list of them:
 
 ```
-hosted-runners stack  --writes-->  SSM  /gha-runner/<name>/infra/*          roles, log group, base image
-                                       /gha-runner/<name>/runner/<label>  (the default runner)
-runner stack         --reads infra/*, writes-->  /gha-runner/<name>/runner/<label>
-Lambdas              --read every  /gha-runner/<name>/runner/*  (kept for a minute)
+hosted-runners stack  --writes-->  SSM  <SsmPrefix>/infra/*          roles, log group, base image
+                                       <SsmPrefix>/runner/<label>  (the default runner)
+runner stack         --reads infra/*, writes-->  <SsmPrefix>/runner/<label>
+Lambdas              --read every  <SsmPrefix>/runner/*  (kept for a minute)
 ```
 
 ```bash
@@ -156,7 +156,7 @@ for f in "small 1024 4096" "medium 2048 8192" "large 4096 16384"; do
 done
 ```
 
-The runner stack takes only the hosted-runners stack's `RunnerSsmPrefix` output as `SsmPrefix`.
+The runner stack takes only the same `SsmPrefix` as the hosted-runners stack (its `RunnerSsmPrefix` output).
 Its other parameters: `Label`, `Image` (blank = the hosted-runners stack's base image),
 `CpuArchitecture`, `Cpu`, `Memory`, `EphemeralStorageGiB`, `UseFargateSpot`,
 `MaxRunnerSeconds`, `Reuse`, `IdleLimit` and `ManagedPolicyArns`. It also works as a
@@ -174,7 +174,7 @@ StackSet template, one stack instance per runner.
   runner. The hosted-runners stack keeps working with the runners that are left, and
   nothing stops you deleting the hosted-runners stack while runner stacks still use its roles.
 - Each runner stack creates its own task role (the AWS permissions its jobs get), under the
-  path `/gha-runner/<RunnerName>/`, the only roles the scale-up Lambda may pass. It starts
+  path `<SsmPrefix>/`, the only roles the scale-up Lambda may pass. It starts
   with no permissions: give it managed policies with `ManagedPolicyArns` (comma-separated
   ARNs). Deploying a runner stack
   needs `CAPABILITY_IAM`.

@@ -9,9 +9,9 @@ Metadata:
   AWS::CloudFormation::Interface:
     ParameterGroups:
       - Label:
-          default: Name
+          default: SSM prefix
         Parameters:
-          - RunnerName
+          - SsmPrefix
       - Label:
           default: GitHub
         Parameters:
@@ -52,8 +52,8 @@ Metadata:
           - ContainerInsights
           - AlarmEmail
     ParameterLabels:
-      RunnerName:
-        default: Name of this set of runners (the SSM prefix is /gha-runner/<name>)
+      SsmPrefix:
+        default: SSM prefix (any path; runner stacks take the same value)
       GitHubOrg:
         default: GitHub organization (or user)
       GitHubRepo:
@@ -89,17 +89,19 @@ Metadata:
 # Parameters
 # ---------------------------------------------------------------------------
 Parameters:
-  RunnerName:
+  SsmPrefix:
     Type: String
-    AllowedPattern: "^[A-Za-z0-9][A-Za-z0-9-]{0,39}$"
-    ConstraintDescription: Letters, digits and hyphens, at most 40 characters.
+    MaxLength: 100
+    AllowedPattern: "^/[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*$"
+    ConstraintDescription: A path that starts with / and has no trailing /, such as /gha-runner/my-runners. Letters, digits, - _ and . only, at most 100 characters.
     Description: >-
-      Names this set of runners, independently of the stack name. It is the SSM
-      prefix (/gha-runner/<name>, the RunnerSsmPrefix output) that runner stacks take
-      as SsmPrefix, the start of the task definition family names, and the path of
-      the task roles that runner stacks may bring (/gha-runner/<name>/). Changing
-      it on a deployed stack moves all of those, and every runner stack has to be
-      updated to the new prefix. To keep the current names, use the old stack name.
+      Where this set of runners is registered in SSM Parameter Store, and the IAM path of
+      the task roles that runner stacks create. Any path will do, such as
+      /gha-runner/my-runners; give every runner stack (base-runner.yaml) the same value,
+      which is also this stack's RunnerSsmPrefix output. It is independent of the stack
+      name. Choose a path that holds only runners: the scale-up Lambda may pass roles under
+      it to ECS tasks and read the parameters under it. Changing it on a deployed stack
+      moves all of those, and every runner stack has to be redeployed with the new value.
 
   GitHubOrg:
     Type: String
@@ -702,7 +704,7 @@ Resources:
   TaskDefinition:
     Type: AWS::ECS::TaskDefinition
     Properties:
-      Family: !Sub "${RunnerName}-runner-${DefaultLabel}"
+      Family: !Sub "${AWS::StackName}-runner-${DefaultLabel}"
       RequiresCompatibilities: [FARGATE]
       NetworkMode: awsvpc
       Cpu: !Ref DefaultCpu
@@ -737,7 +739,7 @@ Resources:
   InfraExecutionRoleParameter:
     Type: AWS::SSM::Parameter
     Properties:
-      Name: !Sub "/gha-runner/${RunnerName}/infra/execution-role-arn"
+      Name: !Sub "${SsmPrefix}/infra/execution-role-arn"
       Type: String
       Value: !GetAtt TaskExecutionRole.Arn
 
@@ -746,7 +748,7 @@ Resources:
   InfraReuseFunctionParameter:
     Type: AWS::SSM::Parameter
     Properties:
-      Name: !Sub "/gha-runner/${RunnerName}/infra/reuse-function-arn"
+      Name: !Sub "${SsmPrefix}/infra/reuse-function-arn"
       Type: String
       Value: !If
         - ReuseEnabled
@@ -756,14 +758,14 @@ Resources:
   InfraLogGroupParameter:
     Type: AWS::SSM::Parameter
     Properties:
-      Name: !Sub "/gha-runner/${RunnerName}/infra/log-group"
+      Name: !Sub "${SsmPrefix}/infra/log-group"
       Type: String
       Value: !Ref RunnerLogGroup
 
   InfraDefaultImageParameter:
     Type: AWS::SSM::Parameter
     Properties:
-      Name: !Sub "/gha-runner/${RunnerName}/infra/default-image"
+      Name: !Sub "${SsmPrefix}/infra/default-image"
       Type: String
       Value: !If [UseDefaultImage, !Sub "${RunnerRepository.RepositoryUri}:latest", !Ref DefaultImage]
 
@@ -772,14 +774,14 @@ Resources:
   InfraFamilyPrefixParameter:
     Type: AWS::SSM::Parameter
     Properties:
-      Name: !Sub "/gha-runner/${RunnerName}/infra/family-prefix"
+      Name: !Sub "${SsmPrefix}/infra/family-prefix"
       Type: String
-      Value: !Sub "${RunnerName}-runner-"
+      Value: !Sub "${AWS::StackName}-runner-"
 
   DefaultRunnerParameter:
     Type: AWS::SSM::Parameter
     Properties:
-      Name: !Sub "/gha-runner/${RunnerName}/runner/${DefaultLabel}"
+      Name: !Sub "${SsmPrefix}/runner/${DefaultLabel}"
       Type: String
       Description: The default runner of the hosted-runners stack.
       Value: !Sub
@@ -830,7 +832,7 @@ Resources:
                 Resource: !GetAtt IngressQueue.Arn
               - Effect: Allow
                 Action: ssm:GetParametersByPath
-                Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/gha-runner/${RunnerName}/runner*"
+                Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${SsmPrefix}/runner*"
 
   WebhookFunction:
     Type: AWS::Lambda::Function
@@ -850,7 +852,7 @@ Resources:
           QUEUE_URL: !Ref JobQueue
           OWNER: !Ref GitHubOrg
           REPO: !Ref GitHubRepo
-          RUNNER_PREFIX: !Sub "/gha-runner/${RunnerName}"
+          RUNNER_PREFIX: !Sub "${SsmPrefix}"
       Code:
         ZipFile: |
           import hashlib, hmac, json, os, time, boto3
@@ -1055,7 +1057,7 @@ Resources:
                 Resource: !Ref PatSecret
               - Effect: Allow
                 Action: ssm:GetParametersByPath
-                Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/gha-runner/${RunnerName}/runner*"
+                Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${SsmPrefix}/runner*"
 
   ReuseFunction:
     Type: AWS::Lambda::Function
@@ -1078,7 +1080,7 @@ Resources:
           OWNER: !Ref GitHubOrg
           REPO: !Ref GitHubRepo
           RUNNER_GROUP_ID: !Ref RunnerGroupId
-          RUNNER_PREFIX: !Sub "/gha-runner/${RunnerName}"
+          RUNNER_PREFIX: !Sub "${SsmPrefix}"
       Code:
         ZipFile: |
           import base64, calendar, hashlib, json, os, re, time, urllib.error, urllib.request, boto3
@@ -1261,13 +1263,13 @@ Resources:
               - Effect: Allow
                 Action: ecs:RunTask
                 # The default runner's and every runner stack's task definitions.
-                Resource: !Sub "arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/${RunnerName}-runner-*:*"
+                Resource: !Sub "arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/${AWS::StackName}-runner-*:*"
                 Condition:
                   ArnEquals:
                     ecs:cluster: !GetAtt Cluster.Arn
               - Effect: Allow
                 Action: ssm:GetParametersByPath
-                Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/gha-runner/${RunnerName}/runner*"
+                Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${SsmPrefix}/runner*"
               - Effect: Allow
                 Action: ecs:ListTasks
                 Resource: "*"
@@ -1279,8 +1281,8 @@ Resources:
                 Resource:
                   - !GetAtt TaskExecutionRole.Arn
                   - !GetAtt TaskRole.Arn
-                  # Task roles of runner stacks: each makes its own, under the path /gha-runner/<RunnerName>/
-                  - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/gha-runner/${RunnerName}/*"
+                  # Task roles of runner stacks: each makes its own, under the path <SsmPrefix>/
+                  - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role${SsmPrefix}/*"
                 Condition:
                   StringEquals:
                     iam:PassedToService: ecs-tasks.amazonaws.com
@@ -1305,7 +1307,7 @@ Resources:
           OWNER: !Ref GitHubOrg
           REPO: !Ref GitHubRepo
           RUNNER_GROUP_ID: !Ref RunnerGroupId
-          RUNNER_PREFIX: !Sub "/gha-runner/${RunnerName}"
+          RUNNER_PREFIX: !Sub "${SsmPrefix}"
           MAX_RUNNERS: !Ref MaxRunners
           IDLE_LIMIT: !Ref IdleLimit
           REUSE_FUNCTION: !If [ReuseEnabled, !Ref ReuseFunction, ""]
@@ -1582,7 +1584,7 @@ Outputs:
     Description: >-
       Give this to base-runner.yaml stacks as SsmPrefix. The Lambdas read every
       runner under <prefix>/runner/.
-    Value: !Sub "/gha-runner/${RunnerName}"
+    Value: !Sub "${SsmPrefix}"
 
   WebhookUrl:
     Description: Payload URL for the GitHub webhook (content type application/json, event "Workflow jobs").

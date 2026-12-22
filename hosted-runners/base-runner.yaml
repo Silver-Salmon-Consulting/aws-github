@@ -237,8 +237,12 @@ Resources:
 
 Outputs:
   TaskRoleArn:
-    Description: The role the jobs of this runner assume; attach more policies to it if jobs need them.
+    Description: The role the jobs of this runner assume.
     Value: !GetAtt TaskRole.Arn
+
+  TaskRoleName:
+    Description: The name of that role.
+    Value: !Ref TaskRole
 
   Label:
     Description: The runs-on label of this runner.

@@ -52,7 +52,7 @@ jobs:
           {
             cat "$RUNNER_TEMP/table.md"
             echo
-            echo "A new PLAYWRIGHT_VERSION needs the same @playwright/test version in the tests."
+            echo "A new PLAYWRIGHT_VERSION needs the same @playwright/test version in the tests. The image keeps the browsers of the versions in PLAYWRIGHT_ALSO as well; edit that list by hand."
           } > "$RUNNER_TEMP/body.md"
           if [ "$(gh pr list --head "$BRANCH" --state open --json number --jq length)" = 0 ]; then
             gh pr create --base main --head "$BRANCH" --title "Update runner image versions" --body-file "$RUNNER_TEMP/body.md"

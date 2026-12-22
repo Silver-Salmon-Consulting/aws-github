@@ -111,9 +111,9 @@ wait_for_runner() {
         log "idle check: a job started, so waiting for it"
         limit=0
       elif ((asks < MAX_ASKS)); then
-        # GitHub says it is busy (or a call failed) but no job is running here: ask again
-        # after another wait.
-        log "idle check: GitHub says runner $RUNNER_ID is busy but no job is running (${answer:-no answer}); asking again in ${waited}s"
+        # GitHub says it is busy, so a job was just assigned and its worker has not started
+        # yet (or GitHub is wrong): ask again after another wait.
+        log "idle check: GitHub says runner $RUNNER_ID is busy ($answer), so a job was probably just assigned and has not started yet; checking again in ${waited}s"
         start=$SECONDS
       else
         log "idle check: $MAX_ASKS asks used and runner $RUNNER_ID is still not removed (${answer:-no answer}); stopping the task"

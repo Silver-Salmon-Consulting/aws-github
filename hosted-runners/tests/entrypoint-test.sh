@@ -105,7 +105,7 @@ run system "${reuse[@]}"
 check "ends the task after a system change" '[ $status = 0 ] && [ "$(cat $report/jobs)" = 1 ] && ! grep -q next $report/asks'
 
 run busy "${reuse[@]}" -e REUSE=false -e FIRST_IDLE_SECONDS=2
-check "quits after three asks when GitHub keeps saying busy" '[ $status = 1 ] && [ "$(grep -c retire $report/asks)" = 3 ] && grep -q "3 asks used" $report/output'
+check "quits after three asks when GitHub keeps saying busy" '[ $status = 1 ] && [ "$(grep -c retire $report/asks)" = 3 ] && grep -q "3 asks used" $report/output && grep -q "a job was probably just assigned" $report/output'
 
 run idle "${reuse[@]}" -e FIRST_IDLE_SECONDS=3
 check "removes a runner that gets no job" '[ $status = 0 ] && grep -q retire $report/asks && ! grep -q next $report/asks'

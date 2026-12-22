@@ -188,6 +188,16 @@ for each runner in it as soon as the hosted-runners stack update finishes. Betwe
 jobs that name those labels match nothing, and their webhooks are not retried:
 re-run those jobs. The parameter `ContainerImage` is now `DefaultImage`.
 
+
+### The same label in more than one region
+
+You can deploy the same runner label in several regions. Every region gets the webhook
+and tries to start a task, but each runner is named after the job (`fargate-<job id>`), and
+GitHub allows one runner of a name. The first region registers it and starts a task; the
+others are refused and start nothing (the log says `a runner for it is already registered`).
+If the first region cannot start its task (for example it is at `MaxRunners`), it removes
+the runner again and the job is retried, so a failure does not strand the job. This
+needs the regions to use the same GitHub organization or repository and the same runner group.
 ### Reusing runners
 
 By default every job gets a new task. To skip the start-up time,

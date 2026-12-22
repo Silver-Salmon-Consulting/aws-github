@@ -79,7 +79,7 @@ Metadata:
       MaxRunners:
         default: Maximum concurrent runners
       IdleLimit:
-        default: Keep reusable runners waiting for (seconds, 0 = off)
+        default: Seconds an idle task waits for another job (0 = off: idle tasks are not removed)
       NatMode:
         default: Outbound internet for runners
       CreateInterfaceEndpoints:
@@ -255,16 +255,18 @@ Parameters:
 
   IdleLimit:
     Type: Number
-    Default: 0
+    Default: 30
     MinValue: 0
     MaxValue: 900
     Description: >-
-      Seconds a reused runner waits for another job before it stops. 0 = every
-      task runs one job and reuse is off for all runners. Otherwise a task of a
-      runner with reuse on cleans up after its job and waits this long for
-      another, and any runner that never gets a job is removed. A runner stack
-      can set its own wait; this value is the default for the rest. Needs an
-      image from the same release as this template. Only for trusted workflows.
+      Turns on the reuse Lambda, which lets idle tasks shut down, and sets how long a
+      reusable task waits for another job. This is the only place the wait is set; runner
+      stacks (base-runner.yaml) do not have their own. A task of a runner with Reuse on
+      cleans up after its job and waits this many seconds for another. Any task that gets
+      no job at all, such as a spare from a cancelled job, is removed 5 minutes after it
+      starts. 0 turns all of that off: every task runs one job, and a task that never gets
+      one keeps running until MaxRunnerSeconds. Needs an image from the same release as
+      this template. Reuse is only for trusted workflows.
 
   MaxRunners:
     Type: Number
@@ -1519,10 +1521,7 @@ Resources:
                       "labels": labels})
                   env = {"RUNNER_JIT_CONFIG": jit["encoded_jit_config"]}
                   if E["REUSE_FUNCTION"]:
-                      # A runner's own "idle-limit" (1 to 900) beats the stack's IdleLimit.
-                      limit = runner.get("idle-limit")
-                      if not (isinstance(limit, int) and not isinstance(limit, bool) and 1 <= limit <= 900):
-                          limit = int(E["IDLE_LIMIT"])
+                      limit = int(E["IDLE_LIMIT"])
                       env.update(RUNNER_ID=jit["runner"]["id"], RUNNER_LABEL=runner["label"],
                                  REUSE="true" if reuse else "false", REUSE_FUNCTION=E["REUSE_FUNCTION"],
                                  REUSE_IDLE_SECONDS=limit)

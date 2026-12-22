@@ -159,7 +159,7 @@ done
 The runner stack takes only the same `SsmPrefix` as the hosted-runners stack (its `RunnerSsmPrefix` output).
 Its other parameters: `Label`, `Image` (blank = the hosted-runners stack's base image),
 `CpuArchitecture`, `Cpu`, `Memory`, `EphemeralStorageGiB`, `UseFargateSpot`,
-`MaxRunnerSeconds`, `Reuse`, `IdleLimit` and `ManagedPolicyArns`. It also works as a
+`MaxRunnerSeconds`, `Reuse` and `ManagedPolicyArns`. It also works as a
 StackSet template, one stack instance per runner.
 
 - A job names one runner label, for example `runs-on: maa-large`. A job naming two
@@ -191,9 +191,9 @@ re-run those jobs. The parameter `ContainerImage` is now `DefaultImage`.
 ### Reusing runners
 
 By default every job gets a new task. To skip the start-up time, set
-`IdleLimit` (try `30` to `60`) and set `Reuse` to `true` on a runner stack. A runner can wait for
-longer or shorter than the stack's `IdleLimit` with its own `IdleLimit` parameter, in seconds (1 to 900).
-The wait for the first job of a new task is separate and unchanged.
+`IdleLimit` (try `30` to `60`) on the hosted-runners stack and set `Reuse` to `true` on a runner stack.
+The wait is set only there; a runner stack has no `IdleLimit` of its own. The same setting also
+removes tasks that never get a job (5 minutes after they start), so leave it above 0 even if you do not use `Reuse`.
 The default runner does not reuse tasks.
 
 The stack parameter was called `ReuseIdleSeconds` before. When updating an existing stack

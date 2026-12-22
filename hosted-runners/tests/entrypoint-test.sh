@@ -109,11 +109,12 @@ check "keeps a runner GitHub says is busy" '[ $status = 0 ] && grep -q retire $r
 
 run idle "${reuse[@]}" -e FIRST_IDLE_SECONDS=3
 check "removes a runner that gets no job" '[ $status = 0 ] && grep -q retire $report/asks && ! grep -q next $report/asks'
+check "logs the idle check" 'grep -q "waiting up to 3s for a job" $report/output && grep -q "idle check at 3s: no job yet" $report/output'
 
 run broken "${reuse[@]}" -e FIRST_IDLE_SECONDS=3
 check "stops the task when the Lambda cannot be called and the runner is idle" '[ $status = 1 ] && grep -q retire $report/asks && grep -q "could not be called" $report/output'
 
 run brokenbusy "${reuse[@]}" -e REUSE=false -e FIRST_IDLE_SECONDS=2
-check "does not call the Lambda while a job is running" '[ $status = 0 ] && grep -q finished $report/log && [ ! -s $report/asks ]'
+check "does not call the Lambda while a job is running, and says so" '[ $status = 0 ] && grep -q finished $report/log && [ ! -s $report/asks ] && grep -q "a job is running, so no call" $report/output'
 
 exit $failed

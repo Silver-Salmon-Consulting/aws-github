@@ -188,9 +188,9 @@ for each runner in it as soon as the hosted-runners stack update finishes. Betwe
 jobs that name those labels match nothing, and their webhooks are not retried:
 re-run those jobs. The parameter `ContainerImage` is now `DefaultImage`.
 
+
 ### Reusing runners
 By default every job gets a new task. To skip the start-up time,
-set `Reuse` to `true` on a runner stack, and `IdleLimit` (try `30` to `60`) to how long a task waits for
 set `Reuse` to `true` on a runner stack, and `IdleLimit` (try `30` to `60`) to how long a task waits for
 the next job. Each runner stack decides this for its own runner; the hosted-runners stack has no
 reuse setting. A task that never gets a job is removed 5 minutes after it starts, with or without `Reuse`.

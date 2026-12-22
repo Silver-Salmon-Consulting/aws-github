@@ -738,14 +738,6 @@ Resources:
       Type: String
       Value: !GetAtt TaskExecutionRole.Arn
 
-  # The task role of every runner stack may invoke this Lambda.
-  InfraReuseFunctionParameter:
-    Type: AWS::SSM::Parameter
-    Properties:
-      Name: !Sub "${SsmPrefix}/infra/reuse-function-arn"
-      Type: String
-      Value: !GetAtt ReuseFunction.Arn
-
   InfraLogGroupParameter:
     Type: AWS::SSM::Parameter
     Properties:
@@ -1060,6 +1052,10 @@ Resources:
       Role: !GetAtt ReuseRole.Arn
       LoggingConfig:
         LogGroup: !Ref ReuseLogGroup
+      # Runner stacks may invoke functions with this tag, so they need no function ARN.
+      Tags:
+        - Key: gha-runners-prefix
+          Value: !Ref SsmPrefix
       Environment:
         Variables:
           PAT_SECRET_ARN: !Ref PatSecret

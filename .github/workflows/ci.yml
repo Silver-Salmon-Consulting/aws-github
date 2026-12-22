@@ -8,6 +8,7 @@ name: CI
 #           push, pull request, tag, weekly run and manual run. Its job name,
 #           "Validate", is the required check of the main branch ruleset.
 # changes   decides which images need building (see below).
+# plan      resolves the versions, the tags and the platforms to build.
 # build     builds and publishes the images for the hosted-runners stack to GHCR, each
 #           one only when something it is made of changed:
 #   gha-aws-fargate-runner             runner-images/ubuntu-image
@@ -26,8 +27,9 @@ name: CI
 # Other branch pushes build nothing. Pull requests from forks only build.
 # A pull request builds the images it changes for amd64 only, and publishes nothing,
 # until it has the label "build-image". Add the label as the last step before merging:
-# it builds and publishes them for both architectures (about 12 minutes for all three),
-# which main would do anyway.
+# it builds and publishes them for both architectures, which main would do anyway. Each
+# architecture builds natively, on a runner of its own, in parallel; the "publish" job then
+# joins the two into one multi-architecture image per tag.
 # Every image carries the commit it was built from (org.opencontainers.image.revision).
 # Versions come from hosted-runners/runner-images/versions.env. The weekly run
 # on main rebuilds all three with them to pick up operating system patches.
@@ -153,28 +155,27 @@ jobs:
           decide playwright gha-aws-fargate-runner-playwright "$dir/playwright-image" "$dir/ubuntu-image" "$dir/versions.env" "$workflow"
           decide claude     gha-aws-fargate-runner-claude     "$dir/claude-code-image" "$dir/ubuntu-image" "$dir/versions.env" "$workflow"
 
-  build:
-    name: Build the images that changed
-    needs: [validate, changes]
-    # Only when validate passed. Everything builds, also when "changes" failed to decide; a tag
-    # whose images were all given the tag, or a change that touches none of them, needs no build.
-    if: ${{ !cancelled() && needs.validate.result == 'success' && (needs.changes.outputs.ubuntu != 'false' || needs.changes.outputs.playwright != 'false' || needs.changes.outputs.claude != 'false') }}
+
+  # What every build leg and the publish job share: versions, tags and the platforms.
+  plan:
+    name: Plan the builds
+    needs: validate
     runs-on: ubuntu-latest
-    services:
-      registry:
-        image: registry:2
-        ports: ["5000:5000"]
+    outputs:
+      image: ${{ steps.meta.outputs.image }}
+      build_args: ${{ steps.meta.outputs.build_args }}
+      tags: ${{ steps.meta.outputs.tags }}
+      playwright_tags: ${{ steps.meta.outputs.playwright_tags }}
+      claude_tags: ${{ steps.meta.outputs.claude_tags }}
+      matrix: ${{ steps.platforms.outputs.matrix }}
+      publish: ${{ steps.platforms.outputs.publish }}
+      full: ${{ steps.platforms.outputs.full }}
     env:
-      UBUNTU: ${{ needs.changes.outputs.ubuntu != 'false' }}
-      PLAYWRIGHT: ${{ needs.changes.outputs.playwright != 'false' }}
-      CLAUDE: ${{ needs.changes.outputs.claude != 'false' }}
       # Forks get a read-only token, so their pull requests only build, as does
       # a manual run on a branch other than main.
       # Everything but a pull request builds in full; a pull request needs the label.
       FULL: ${{ github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'build-image') }}
       PUBLISH: ${{ (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'build-image')) && (github.event.pull_request.head.repo.full_name == github.repository || github.ref == 'refs/heads/main' || github.ref_type == 'tag') }}
-      # Without the label a pull request builds for amd64 only.
-      PLATFORMS: ${{ (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'build-image')) && 'linux/amd64,linux/arm64' || 'linux/amd64' }}
     steps:
       - name: Check out the repository
         uses: actions/checkout@v5
@@ -189,6 +190,7 @@ jobs:
           version="$(sed -n 's/^RUNNER_VERSION=//p' <<< "$versions")"
           printf 'build_args<<EOF\n%s\nEOF\n' "$versions" >> "$GITHUB_OUTPUT"
           image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/gha-aws-fargate-runner"
+          echo "image=$image" >> "$GITHUB_OUTPUT"
           if [ -n "$PR_NUMBER" ]; then
             tags=("pr$PR_NUMBER")
           elif [ "$GITHUB_REF_TYPE" = tag ]; then
@@ -209,19 +211,63 @@ jobs:
             printf "$image-claude:%s\n" "${tags[@]}"
             echo EOF
           } >> "$GITHUB_OUTPUT"
-          # What playwright and claude are built on: the ubuntu image built in this run,
-          # else the published one (a tag's own, when it was just given the tag).
+
+      # Each architecture builds natively on a runner of its own, in parallel: emulating
+      # arm64 with QEMU took most of the time. Without the label a pull request builds
+      # for amd64 only.
+      - name: Choose the platforms to build
+        id: platforms
+        run: |
+          amd='{"arch":"amd64","platform":"linux/amd64","runner":"ubuntu-latest"}'
+          arm='{"arch":"arm64","platform":"linux/arm64","runner":"ubuntu-24.04-arm"}'
+          if [ "$FULL" = true ]; then matrix="[$amd,$arm]"; else matrix="[$amd]"; fi
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+          echo "publish=$PUBLISH" >> "$GITHUB_OUTPUT"
+          echo "full=$FULL" >> "$GITHUB_OUTPUT"
+
+  # One leg per architecture. A leg builds the images that changed for its architecture
+  # and, when publishing, pushes each to GHCR by digest, without a tag. The "publish" job
+  # then joins the legs' digests into one multi-architecture image per tag.
+  build:
+    name: Build the images that changed (${{ matrix.arch }})
+    needs: [validate, plan, changes]
+    # Only when validate passed. Everything builds, also when "changes" failed to decide; a tag
+    # whose images were all given the tag, or a change that touches none of them, needs no build.
+    if: ${{ !cancelled() && needs.validate.result == 'success' && needs.plan.result == 'success' && (needs.changes.outputs.ubuntu != 'false' || needs.changes.outputs.playwright != 'false' || needs.changes.outputs.claude != 'false') }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    services:
+      registry:
+        image: registry:2
+        ports: ["5000:5000"]
+    env:
+      UBUNTU: ${{ needs.changes.outputs.ubuntu != 'false' }}
+      PLAYWRIGHT: ${{ needs.changes.outputs.playwright != 'false' }}
+      CLAUDE: ${{ needs.changes.outputs.claude != 'false' }}
+      PUBLISH: ${{ needs.plan.outputs.publish }}
+      IMAGE: ${{ needs.plan.outputs.image }}
+      # Pushes an image to GHCR by digest, without a tag, when publishing.
+      PUSH_BY_DIGEST: ${{ needs.plan.outputs.publish == 'true' && format('type=image,name={0}{{0}},push-by-digest=true,name-canonical=true,push=true', needs.plan.outputs.image) || '' }}
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v5
+
+      # What playwright and claude are built on: the ubuntu image built in this run,
+      # else the published one (a tag's own, when it was just given the tag).
+      - name: Find the image the others are built on
+        id: base
+        run: |
           if [ "$UBUNTU" = true ]; then
             echo "ubuntu_ref=localhost:5000/gha-aws-fargate-runner:build" >> "$GITHUB_OUTPUT"
           elif [ "$GITHUB_REF_TYPE" = tag ]; then
-            echo "ubuntu_ref=$image:$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
+            echo "ubuntu_ref=$IMAGE:$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
           else
-            echo "ubuntu_ref=$image:latest" >> "$GITHUB_OUTPUT"
+            echo "ubuntu_ref=$IMAGE:latest" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Set up QEMU, for the arm64 builds
-        uses: docker/setup-qemu-action@v4
-        if: env.FULL == 'true'
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
         with:
@@ -236,82 +282,165 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ github.token }}
 
-      # Nothing is published unless the runner supervisor behaves in the image.
+      # Nothing is published unless the runner supervisor behaves in the image. The test
+      # runs the amd64 image; the publish job waits for every leg.
       - name: Build the ubuntu image for amd64, to test the supervisor
         uses: docker/build-push-action@v7
-        if: env.UBUNTU == 'true'
+        if: env.UBUNTU == 'true' && matrix.arch == 'amd64'
         with:
           context: hosted-runners/runner-images/ubuntu-image
           target: ubuntu
           platforms: linux/amd64
-          build-args: ${{ steps.meta.outputs.build_args }}
+          build-args: ${{ needs.plan.outputs.build_args }}
           load: true
           tags: runner-test
+          cache-from: type=gha,scope=ubuntu-${{ matrix.arch }}
 
       - name: Test the runner supervisor
-        if: env.UBUNTU == 'true'
+        if: env.UBUNTU == 'true' && matrix.arch == 'amd64'
         run: |
           # setup-buildx builds in its own container; this build must see the loaded image.
           DOCKER_BUILDKIT=1 BUILDX_BUILDER=default bash hosted-runners/tests/entrypoint-test.sh runner-test
 
       - name: The images wait for the label
-        if: env.FULL != 'true'
+        if: matrix.arch == 'amd64' && needs.plan.outputs.full != 'true'
         run: |
           echo "::notice::Built the changed images for amd64 only. Add the label build-image, as the last step before merging, to build and publish them for both architectures."
 
       # The playwright and claude images are built on the ubuntu image, which they find
       # in this registry; the push to GHCR below reuses these layers.
-      - name: Build the ubuntu image for both architectures and push it to the local registry
+      - name: Build the ubuntu image and push it to the local registry
         uses: docker/build-push-action@v7
         if: env.UBUNTU == 'true'
         with:
           context: hosted-runners/runner-images/ubuntu-image
           target: ubuntu
-          platforms: ${{ env.PLATFORMS }}
-          build-args: ${{ steps.meta.outputs.build_args }}
+          platforms: ${{ matrix.platform }}
+          build-args: ${{ needs.plan.outputs.build_args }}
+          provenance: false
           push: true
           tags: localhost:5000/gha-aws-fargate-runner:build
+          cache-from: type=gha,scope=ubuntu-${{ matrix.arch }}
+          cache-to: type=gha,scope=ubuntu-${{ matrix.arch }},mode=max,ignore-error=true
 
-      - name: Build the ubuntu image (gha-aws-fargate-runner) and publish it to GHCR
+      - name: Build the ubuntu image (gha-aws-fargate-runner) and push it to GHCR
+        id: ubuntu
         uses: docker/build-push-action@v7
-        if: env.UBUNTU == 'true' && env.FULL == 'true'
+        if: env.UBUNTU == 'true' && env.PUBLISH == 'true'
         with:
           context: hosted-runners/runner-images/ubuntu-image
           target: ubuntu
-          platforms: ${{ env.PLATFORMS }}
-          build-args: ${{ steps.meta.outputs.build_args }}
-          push: ${{ env.PUBLISH }}
-          tags: ${{ steps.meta.outputs.tags }}
+          platforms: ${{ matrix.platform }}
+          build-args: ${{ needs.plan.outputs.build_args }}
+          provenance: false
+          outputs: ${{ format(env.PUSH_BY_DIGEST, '') }}
+          cache-from: type=gha,scope=ubuntu-${{ matrix.arch }}
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
 
       - name: Build the playwright image (gha-aws-fargate-runner-playwright)
+        id: playwright
         uses: docker/build-push-action@v7
         if: env.PLAYWRIGHT == 'true'
         with:
           context: hosted-runners/runner-images/playwright-image
-          platforms: ${{ env.PLATFORMS }}
+          platforms: ${{ matrix.platform }}
           build-args: |
-            ${{ steps.meta.outputs.build_args }}
-            UBUNTU_IMAGE=${{ steps.meta.outputs.ubuntu_ref }}
-          push: ${{ env.PUBLISH }}
-          tags: ${{ steps.meta.outputs.playwright_tags }}
+            ${{ needs.plan.outputs.build_args }}
+            UBUNTU_IMAGE=${{ steps.base.outputs.ubuntu_ref }}
+          provenance: false
+          outputs: ${{ format(env.PUSH_BY_DIGEST, '-playwright') }}
+          cache-from: type=gha,scope=playwright-${{ matrix.arch }}
+          cache-to: type=gha,scope=playwright-${{ matrix.arch }},mode=max,ignore-error=true
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
 
       - name: Build the claude-code image (gha-aws-fargate-runner-claude)
+        id: claude
         uses: docker/build-push-action@v7
         if: env.CLAUDE == 'true'
         with:
           context: hosted-runners/runner-images/claude-code-image
-          platforms: ${{ env.PLATFORMS }}
+          platforms: ${{ matrix.platform }}
           build-args: |
-            ${{ steps.meta.outputs.build_args }}
-            UBUNTU_IMAGE=${{ steps.meta.outputs.ubuntu_ref }}
-          push: ${{ env.PUBLISH }}
-          tags: ${{ steps.meta.outputs.claude_tags }}
+            ${{ needs.plan.outputs.build_args }}
+            UBUNTU_IMAGE=${{ steps.base.outputs.ubuntu_ref }}
+          provenance: false
+          outputs: ${{ format(env.PUSH_BY_DIGEST, '-claude') }}
+          cache-from: type=gha,scope=claude-${{ matrix.arch }}
+          cache-to: type=gha,scope=claude-${{ matrix.arch }},mode=max,ignore-error=true
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
+
+      - name: Keep the digests of the pushed images
+        if: env.PUBLISH == 'true'
+        env:
+          UBUNTU_DIGEST: ${{ steps.ubuntu.outputs.digest }}
+          PLAYWRIGHT_DIGEST: ${{ steps.playwright.outputs.digest }}
+          CLAUDE_DIGEST: ${{ steps.claude.outputs.digest }}
+        run: |
+          mkdir digests
+          [ -z "$UBUNTU_DIGEST" ]     || printf '%s' "$UBUNTU_DIGEST" > digests/ubuntu
+          [ -z "$PLAYWRIGHT_DIGEST" ] || printf '%s' "$PLAYWRIGHT_DIGEST" > digests/playwright
+          [ -z "$CLAUDE_DIGEST" ]     || printf '%s' "$CLAUDE_DIGEST" > digests/claude
+          ls digests
+
+      - name: Upload the digests
+        if: env.PUBLISH == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: digests-${{ matrix.arch }}
+          path: digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  # Joins what the legs pushed into one multi-architecture image per tag. It runs only
+  # when every leg succeeded, which includes the supervisor test.
+  publish:
+    name: Publish the images
+    needs: [plan, changes, build]
+    if: ${{ !cancelled() && needs.build.result == 'success' && needs.plan.outputs.publish == 'true' }}
+    runs-on: ubuntu-latest
+    env:
+      IMAGE: ${{ needs.plan.outputs.image }}
+      UBUNTU: ${{ needs.changes.outputs.ubuntu != 'false' }}
+      PLAYWRIGHT: ${{ needs.changes.outputs.playwright != 'false' }}
+      CLAUDE: ${{ needs.changes.outputs.claude != 'false' }}
+      TAGS: ${{ needs.plan.outputs.tags }}
+      PLAYWRIGHT_TAGS: ${{ needs.plan.outputs.playwright_tags }}
+      CLAUDE_TAGS: ${{ needs.plan.outputs.claude_tags }}
+    steps:
+      - name: Download the digests
+        uses: actions/download-artifact@v8
+        with:
+          pattern: digests-*
+          path: digests
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Create the multi-architecture images
+        run: |
+          set -euo pipefail
+          # merge <image> <digest file name> <tags, one per line>
+          merge() {
+            local image="$1" key="$2" tags="$3" tag f
+            local -a args=() refs=()
+            while read -r tag; do [ -z "$tag" ] || args+=(-t "$tag"); done <<< "$tags"
+            for f in digests/*/"$key"; do refs+=("$image@$(cat "$f")"); done
+            echo "$image: ${#refs[@]} architecture(s)"
+            docker buildx imagetools create "${args[@]}" "${refs[@]}"
+          }
+          [ "$UBUNTU" != true ]     || merge "$IMAGE"            ubuntu     "$TAGS"
+          [ "$PLAYWRIGHT" != true ] || merge "$IMAGE-playwright" playwright "$PLAYWRIGHT_TAGS"
+          [ "$CLAUDE" != true ]     || merge "$IMAGE-claude"     claude     "$CLAUDE_TAGS"

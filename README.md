@@ -43,7 +43,7 @@ aws cloudformation deploy \
   --stack-name gha-fargate-runner --capabilities CAPABILITY_IAM \
   --parameter-overrides GitHubOrg=my-org GitHubRepo=my-repo \
       GitHubPat=<token> DefaultLabel=silversalmon-gh-generic \
-      DefaultImage=ghcr.io/silver-salmon-consulting/runner-gha:latest
+      DefaultImage=ghcr.io/silver-salmon-consulting/aws-fargate-runner-gha:latest
 
 # 1b. More runners, one stack each (see "Runners" below)
 aws cloudformation deploy \
@@ -53,7 +53,7 @@ aws cloudformation deploy \
 
 # 2. Runner image: either deploy with the published one, built by the
 #    "Build runner images" workflow (no Docker or ECR needed):
-#      DefaultImage=ghcr.io/silver-salmon-consulting/runner-gha:latest
+#      DefaultImage=ghcr.io/silver-salmon-consulting/aws-fargate-runner-gha:latest
 #    A pull request that changes the image publishes it as :pr<number>
 #    instead, for trying changes before merging, once it has the label
 #    build-image (without it the workflow builds and tests only the amd64
@@ -62,9 +62,9 @@ aws cloudformation deploy \
 #    ...:v1.2.0 (in seconds, by giving the latest images the tag, when the image
 #    sources are unchanged since they were built; otherwise it builds them). What goes into the images is pinned in runner-images/versions.env; the
 #    "Update runner image versions" workflow opens a pull request to raise them.
-#    For browser tests, runner-gha-playwright (built from runner-images/playwright-image) has the same tags and adds
+#    For browser tests, aws-fargate-runner-gha-playwright (built from runner-images/playwright-image) has the same tags and adds
 #    Node.js and Playwright's Chromium. For jobs that send Claude a prompt,
-#    runner-gha-claude adds Node.js and the Claude Code CLI; the job passes
+#    aws-fargate-runner-gha-claude adds Node.js and the Claude Code CLI; the job passes
 #    ANTHROPIC_API_KEY or CLAUDE_CODE_OAUTH_TOKEN from a GitHub secret.
 #    or build your own and push it (outputs: RunnerRepositoryUri):
 cd hosted-runners/runner-images/ubuntu-image

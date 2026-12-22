@@ -61,7 +61,7 @@ Parameters:
   SsmPrefix:
     Type: String
     AllowedPattern: "^/gha-runner/[A-Za-z0-9-]+$"
-    ConstraintDescription: The RunnerSsmPrefix output of the hosted-runners stack, such as /gha-runner/maa-runners.
+    ConstraintDescription: The RunnerSsmPrefix output of the hosted-runners stack, such as /gha-runner/maa.
     Description: >-
       The RunnerSsmPrefix output of the hosted-runners stack this runner belongs to.
 
@@ -143,11 +143,11 @@ Parameters:
     Type: String
     Default: ""
     AllowedPattern: "^$|^arn:[a-z-]+:iam::[0-9]{12}:role/gha-runner/[A-Za-z0-9-]+/.+$"
-    ConstraintDescription: Blank, or a role whose path is /gha-runner/<hosted-runners stack name>/.
+    ConstraintDescription: Blank, or a role whose path is /gha-runner/<RunnerName of the hosted-runners stack>/.
     Description: >-
       The AWS permissions jobs of this runner get. Blank = the hosted-runners stack's
       shared task role. A role of your own must trust ecs-tasks.amazonaws.com, sit
-      under the path /gha-runner/<hosted-runners stack name>/ (which is what the scale-up
+      under the path /gha-runner/<RunnerName of the hosted-runners stack>/ (which is what the scale-up
       Lambda may pass), and, with Reuse, be allowed lambda:InvokeFunction on the
       hosted-runners stack's reuse Lambda.
 

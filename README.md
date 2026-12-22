@@ -42,7 +42,7 @@ aws cloudformation deploy \
   --template-file hosted-runners/fargate-runners.yaml \
   --stack-name gha-fargate-runner --capabilities CAPABILITY_IAM \
   --parameter-overrides GitHubOrg=my-org GitHubRepo=my-repo \
-      GitHubPat=<token> DefaultLabel=silversalmon-gh-generic
+      RunnerName=gha-fargate-runner GitHubPat=<token> DefaultLabel=silversalmon-gh-generic
 
 # 1b. More runners, one stack each (see "Runners" below)
 aws cloudformation deploy \
@@ -82,6 +82,7 @@ docker buildx build --platform linux/amd64 -t <RunnerRepositoryUri>:latest --pus
 
 | Parameter | Default | Purpose |
 |---|---|---|
+| `RunnerName` | *(required)* | Names this set of runners: the SSM prefix is `/gha-runner/<RunnerName>` (the `RunnerSsmPrefix` output), and it starts the task definition family names. Not tied to the stack name. To keep the names of a stack deployed before this parameter existed, pass the old stack name |
 | `GitHubOrg` | *(required)* | Organization or user |
 | `GitHubRepo` | blank | Repository name; blank = organization-level runners |
 | `GitHubPat` | blank | Token for the scale-up and reuse Lambdas (fine-grained: repo "Administration: write" + "Actions: read", or org "Self-hosted runners: write"). Give this or a GitHub App; see [GitHub App credentials](#github-app-credentials) |
@@ -140,10 +141,10 @@ The hosted-runners stack installs one, the **default runner** (`DefaultLabel`, `
 without touching the hosted-runners stack, and the hosted-runners stack has no list of them:
 
 ```
-hosted-runners stack  --writes-->  SSM  /gha-runner/<stack>/infra/*          roles, log group, base image
-                                       /gha-runner/<stack>/runner/<label>  (the default runner)
-runner stack         --reads infra/*, writes-->  /gha-runner/<stack>/runner/<label>
-Lambdas              --read every  /gha-runner/<stack>/runner/*  (kept for a minute)
+hosted-runners stack  --writes-->  SSM  /gha-runner/<name>/infra/*          roles, log group, base image
+                                       /gha-runner/<name>/runner/<label>  (the default runner)
+runner stack         --reads infra/*, writes-->  /gha-runner/<name>/runner/<label>
+Lambdas              --read every  /gha-runner/<name>/runner/*  (kept for a minute)
 ```
 
 ```bash
@@ -173,7 +174,7 @@ StackSet template, one stack instance per runner.
   runner. The hosted-runners stack keeps working with the runners that are left, and
   nothing stops you deleting the hosted-runners stack while runner stacks still use its roles.
 - A runner stack's `TaskRoleArn` must be a role under the path
-  `/gha-runner/<hosted-runners stack name>/`, the only roles the scale-up Lambda may pass.
+  `/gha-runner/<RunnerName>/`, the only roles the scale-up Lambda may pass.
 - Runners share `MaxRunners` and the account's Fargate vCPU quota.
 - The Lambda logs say why a job was not picked up: no matching runner, or a runner
   parameter that is not valid (it is skipped). A moving tag such as `:latest` is pulled

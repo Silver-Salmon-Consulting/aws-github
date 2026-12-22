@@ -61,7 +61,7 @@ Parameters:
   SsmPrefix:
     Type: String
     AllowedPattern: "^/gha-runner/[A-Za-z0-9-]+$"
-    ConstraintDescription: The RunnerSsmPrefix output of the hosted-runners stack, such as /gha-runner/maa.
+    ConstraintDescription: The RunnerSsmPrefix output of the hosted-runners stack, such as /gha-runner/my-runners.
     Description: >-
       The RunnerSsmPrefix output of the hosted-runners stack this runner belongs to.
 

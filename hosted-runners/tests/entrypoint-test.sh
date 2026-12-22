@@ -14,7 +14,7 @@ echo "$n" >/report/jobs
 echo "job $n user=$(id -un) home=$HOME" >>/report/log
 case "$SCENARIO" in
   idle) sleep 1000 ;;
-  busy) sleep 8; echo finished >>/report/log; exit 0 ;;
+  busy) sleep 1000 ;;
   brokenbusy) (exec -a Runner.Worker sleep 9) & wait; echo finished >>/report/log; exit 0 ;;
   broken) sleep 1000 ;;
 esac
@@ -105,14 +105,14 @@ run system "${reuse[@]}"
 check "ends the task after a system change" '[ $status = 0 ] && [ "$(cat $report/jobs)" = 1 ] && ! grep -q next $report/asks'
 
 run busy "${reuse[@]}" -e REUSE=false -e FIRST_IDLE_SECONDS=2
-check "keeps a runner GitHub says is busy" '[ $status = 0 ] && grep -q retire $report/asks && grep -q finished $report/log'
+check "quits after three asks when GitHub keeps saying busy" '[ $status = 1 ] && [ "$(grep -c retire $report/asks)" = 3 ] && grep -q "3 asks used" $report/output'
 
 run idle "${reuse[@]}" -e FIRST_IDLE_SECONDS=3
 check "removes a runner that gets no job" '[ $status = 0 ] && grep -q retire $report/asks && ! grep -q next $report/asks'
 check "logs the idle check" 'grep -q "waiting up to 3s for a job" $report/output && grep -q "idle check at 3s: no job yet" $report/output'
 
 run broken "${reuse[@]}" -e FIRST_IDLE_SECONDS=3
-check "stops the task when the Lambda cannot be called and the runner is idle" '[ $status = 1 ] && grep -q retire $report/asks && grep -q "could not be called" $report/output'
+check "quits after three failed asks when the runner is idle" '[ $status = 1 ] && [ "$(grep -c retire $report/asks)" = 3 ] && grep -q "3 asks used" $report/output'
 
 run brokenbusy "${reuse[@]}" -e REUSE=false -e FIRST_IDLE_SECONDS=2
 check "does not call the Lambda while a job is running, and says so" '[ $status = 0 ] && grep -q finished $report/log && [ ! -s $report/asks ] && grep -q "a job is running, so no call" $report/output'

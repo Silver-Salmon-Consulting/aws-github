@@ -721,6 +721,20 @@ Resources:
           Image: !If [UseDefaultImage, !Sub "${RunnerRepository.RepositoryUri}:latest", !Ref DefaultImage]
           Essential: true
           StopTimeout: 120
+          # Healthy while the GitHub runner process is running. A reusable task is without
+          # one for a short while between jobs (clean-up, then the next registration), so
+          # five misses in a row, over about 2.5 minutes, are needed to fail. ECS then stops
+          # the task, so a runner that died or hung does not sit there until MaxRunnerSeconds.
+          # The [L] keeps the check from matching its own command line. No tool beyond sh and
+          # grep is needed.
+          HealthCheck:
+            Command:
+              - CMD-SHELL
+              - grep -qa 'Runner.[L]istener' /proc/[0-9]*/cmdline
+            Interval: 30
+            Timeout: 10
+            Retries: 5
+            StartPeriod: 120
           Environment:
             - Name: RUNNER_MAX_SECONDS
               Value: !Ref MaxRunnerSeconds

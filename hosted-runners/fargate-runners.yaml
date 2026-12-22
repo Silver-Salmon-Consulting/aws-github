@@ -738,7 +738,7 @@ Resources:
       Type: String
       Value: !GetAtt TaskExecutionRole.Arn
 
-  # Runner stacks that turn on Reuse let their task role invoke this Lambda.
+  # The task role of every runner stack may invoke this Lambda.
   InfraReuseFunctionParameter:
     Type: AWS::SSM::Parameter
     Properties:

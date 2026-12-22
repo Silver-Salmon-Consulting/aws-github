@@ -209,7 +209,6 @@ Conditions:
   IsArm: !Equals [!Ref CpuArchitecture, ARM64]
   UseDefaultImage: !Equals [!Ref Image, ""]
   HasManagedPolicies: !Not [!Equals [!Join ["", !Ref ManagedPolicyArns], ""]]
-  ReuseRequested: !Equals [!Ref Reuse, "true"]
 
 Resources:
   # What the jobs of this runner can do in AWS. It sits under the path <SsmPrefix>/, the
@@ -226,18 +225,18 @@ Resources:
             Principal: { Service: ecs-tasks.amazonaws.com }
             Action: sts:AssumeRole
       ManagedPolicyArns: !If [HasManagedPolicies, !Ref ManagedPolicyArns, !Ref "AWS::NoValue"]
-      # With Reuse, the runner supervisor asks the hosted-runners stack's reuse Lambda for
-      # its next registration. Job steps share this role, so that Lambda checks every request.
-      Policies: !If
-        - ReuseRequested
-        - - PolicyName: reuse
-            PolicyDocument:
-              Version: "2012-10-17"
-              Statement:
-                - Effect: Allow
-                  Action: lambda:InvokeFunction
-                  Resource: !Sub "{{resolve:ssm:${SsmPrefix}/infra/reuse-function-arn}}"
-        - !Ref "AWS::NoValue"
+      # The runner supervisor calls the hosted-runners stack's reuse Lambda to remove an
+      # idle or finished runner, and with Reuse to get its next registration. Every task
+      # needs this, whether or not Reuse is on. Job steps share this role, so that Lambda
+      # checks every request.
+      Policies:
+        - PolicyName: reuse
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource: !Sub "{{resolve:ssm:${SsmPrefix}/infra/reuse-function-arn}}"
 
   TaskDefinition:
     Type: AWS::ECS::TaskDefinition

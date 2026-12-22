@@ -15,6 +15,8 @@ echo "job $n user=$(id -un) home=$HOME" >>/report/log
 case "$SCENARIO" in
   idle) sleep 1000 ;;
   busy) sleep 8; echo finished >>/report/log; exit 0 ;;
+  brokenbusy) (exec -a Runner.Worker sleep 9) & wait; echo finished >>/report/log; exit 0 ;;
+  broken) sleep 1000 ;;
 esac
 if [ "$n" = 1 ]; then
   mkdir -p ~/.aws ~/.npm ~/actions-runner/_work/_tool ~/actions-runner/_work/repo
@@ -45,6 +47,7 @@ cat >"$work/aws" <<'EOF'
 out="${@: -1}"
 while [ $# -gt 1 ]; do [ "$1" = --payload ] && payload="$2"; shift; done
 echo "$payload" >>/report/asks
+case "$SCENARIO" in broken|brokenbusy) echo "AccessDeniedException" >&2; exit 254 ;; esac
 case "$(jq -r .action <<<"$payload")" in
   retire) if [ "$SCENARIO" = busy ]; then echo '{"retired":false}'; else echo '{"retired":true}'; fi >"$out" ;;
   next) echo '{"jit":"next","runner_id":2}' >"$out" ;;
@@ -106,5 +109,11 @@ check "keeps a runner GitHub says is busy" '[ $status = 0 ] && grep -q retire $r
 
 run idle "${reuse[@]}" -e FIRST_IDLE_SECONDS=3
 check "removes a runner that gets no job" '[ $status = 0 ] && grep -q retire $report/asks && ! grep -q next $report/asks'
+
+run broken "${reuse[@]}" -e FIRST_IDLE_SECONDS=3
+check "stops the task when the Lambda cannot be called and the runner is idle" '[ $status = 1 ] && grep -q retire $report/asks && grep -q "could not be called" $report/output'
+
+run brokenbusy "${reuse[@]}" -e REUSE=false -e FIRST_IDLE_SECONDS=2
+check "keeps a runner with a job running when the Lambda cannot be called" '[ $status = 0 ] && grep -q finished $report/log'
 
 exit $failed

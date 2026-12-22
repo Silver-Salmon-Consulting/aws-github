@@ -5,11 +5,13 @@
 # one-time config in RUNNER_JIT_CONFIG. A JIT runner accepts a single job and
 # GitHub removes it automatically afterwards.
 #
-# By default the task runs that one job and exits. When the stack turns reuse on
-# it also sets REUSE_FUNCTION, and this script:
+# The hosted-runners stack also sets REUSE_FUNCTION (a task of an older stack may not), and
+# then this script:
 #   - gives up a runner that gets no job in REUSE_IDLE_SECONDS. It never just
 #     kills it: the Lambda deletes the registration first, and GitHub refuses if
 #     a job has just been assigned.
+#     If the Lambda cannot be called and no job is running, the task stops (exit code 1)
+#     instead of idling; while a job is running it waits and tries again.
 #   - for a reusable runner (REUSE=true), cleans up after a job and asks the
 #     Lambda for another registration.
 #
@@ -63,20 +65,39 @@ start_runner() {
   cd /
 }
 
+# True while the runner is running a job (it starts a Runner.Worker process for each).
+job_running() {
+  grep -qa 'Runner.[W]orker' /proc/[0-9]*/cmdline 2>/dev/null
+}
+
 # Waits for the runner to finish. A runner that stays idle is given up, but only
-# once GitHub has agreed to delete it.
+# once GitHub has agreed to delete it. Returns 0 when the runner finished, 1 when it
+# was given up, and 2 when the Lambda could not be reached while the runner was idle.
 wait_for_runner() {
-  local limit=$1 start=$SECONDS answer
+  local limit=$1 start=$SECONDS answer try
   while kill -0 "$RUNNER_PID" 2>/dev/null; do
     if ((limit > 0 && SECONDS - start >= limit)); then
-      answer="$(ask "{\"action\":\"retire\",\"runner_id\":$RUNNER_ID}")" || answer=""
+      for try in 1 2 3; do
+        answer="$(ask "{\"action\":\"retire\",\"runner_id\":$RUNNER_ID}")" && break
+        answer=""
+        sleep "$POLL"
+      done
       if [ "$(jq -r '.retired // false' <<<"$answer" 2>/dev/null)" = true ]; then
         log "no job in ${limit}s; runner removed"
         kill -TERM "$RUNNER_PID" 2>/dev/null
         return 1
       fi
-      # Busy, or the Lambda could not be reached: keep the runner either way.
-      if [ -n "$answer" ]; then limit=0; else start=$SECONDS; fi
+      if [ -n "$answer" ]; then
+        limit=0 # GitHub says it is busy: wait for the job
+      elif job_running; then
+        start=$SECONDS # the Lambda failed, but a job is running: keep it, ask again later
+      else
+        # The Lambda failed and the runner is idle, so nothing is gained by waiting.
+        log "the reuse Lambda could not be called and the runner is idle; stopping the task"
+        kill -TERM "$RUNNER_PID" 2>/dev/null
+        wait "$RUNNER_PID" 2>/dev/null
+        return 2
+      fi
     fi
     sleep "$POLL"
   done
@@ -167,7 +188,11 @@ main() {
     : >"$STATE/marker"
     ls -A / /home >"$STATE/listing"
     start_runner
-    wait_for_runner "$idle" || break
+    wait_for_runner "$idle"
+    case $? in
+      1) break ;;
+      2) exit 1 ;; # the Lambda could not be called: stop, and show the task as failed
+    esac
     [ "$REUSE" = true ] || break
     if ((job >= MAX_JOBS || SECONDS >= MAX_AGE)); then
       log "retiring after $job job(s) and ${SECONDS}s"

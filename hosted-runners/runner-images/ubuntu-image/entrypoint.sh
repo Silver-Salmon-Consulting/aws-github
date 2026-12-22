@@ -11,8 +11,8 @@
 #   - gives up a runner that gets no job in REUSE_IDLE_SECONDS. It never just
 #     kills it: the Lambda deletes the registration first, and GitHub refuses if
 #     a job has just been assigned.
-#     If the Lambda cannot be called and no job is running, the task stops (exit code 1)
-#     instead of idling; while a job is running it waits and tries again.
+#     While a job is running it makes no call. If the Lambda cannot be called and the
+#     runner is idle, the task stops (exit code 1) instead of idling.
 #   - for a reusable runner (REUSE=true), cleans up after a job and asks the
 #     Lambda for another registration.
 #
@@ -78,6 +78,10 @@ wait_for_runner() {
   local limit=$1 start=$SECONDS answer try
   while kill -0 "$RUNNER_PID" 2>/dev/null; do
     if ((limit > 0 && SECONDS - start >= limit)); then
+      if job_running; then
+        limit=0 # a job is running, so the runner is not idle: no call, just wait for it
+        continue
+      fi
       for try in 1 2 3; do
         answer="$(ask "{\"action\":\"retire\",\"runner_id\":$RUNNER_ID}")" && break
         answer=""
@@ -90,8 +94,10 @@ wait_for_runner() {
       fi
       if [ -n "$answer" ]; then
         limit=0 # GitHub says it is busy: wait for the job
+      elif ! kill -0 "$RUNNER_PID" 2>/dev/null; then
+        continue # the runner finished while the calls were failing; the loop ends
       elif job_running; then
-        start=$SECONDS # the Lambda failed, but a job is running: keep it, ask again later
+        limit=0 # a job started while the calls were failing: wait for it
       else
         # The Lambda failed and the runner is idle, so nothing is gained by waiting.
         log "the reuse Lambda could not be called and the runner is idle; stopping the task"

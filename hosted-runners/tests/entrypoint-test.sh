@@ -114,6 +114,6 @@ run broken "${reuse[@]}" -e FIRST_IDLE_SECONDS=3
 check "stops the task when the Lambda cannot be called and the runner is idle" '[ $status = 1 ] && grep -q retire $report/asks && grep -q "could not be called" $report/output'
 
 run brokenbusy "${reuse[@]}" -e REUSE=false -e FIRST_IDLE_SECONDS=2
-check "keeps a runner with a job running when the Lambda cannot be called" '[ $status = 0 ] && grep -q finished $report/log'
+check "does not call the Lambda while a job is running" '[ $status = 0 ] && grep -q finished $report/log && [ ! -s $report/asks ]'
 
 exit $failed

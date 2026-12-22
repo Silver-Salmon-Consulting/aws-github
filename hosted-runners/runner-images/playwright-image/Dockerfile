@@ -6,11 +6,12 @@
 #   docker buildx build $(grep -E '^[A-Z_]+=' ../versions.env | sed 's/^/--build-arg /') \
 #     --build-arg UBUNTU_IMAGE=<ubuntu image> --platform linux/amd64 -t <tag> .
 #
-# The versions come from ../versions.env, so none has a default here.
+# The versions come from ../versions.env, so none has a default here. Both ARGs
+# precede the first FROM so that FROM ${UBUNTU_IMAGE} can use the second.
 ARG NODE_VERSION
+ARG UBUNTU_IMAGE
 FROM node:${NODE_VERSION}-bookworm-slim AS node
 
-ARG UBUNTU_IMAGE
 FROM ${UBUNTU_IMAGE}
 ARG PLAYWRIGHT_VERSION
 ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright

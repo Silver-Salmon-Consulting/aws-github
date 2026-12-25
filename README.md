@@ -201,10 +201,12 @@ needs the regions to use the same GitHub organization or repository and the same
 ### Reusing runners
 
 By default every job gets a new task. To skip the start-up time,
-set `Reuse` to `true` on a runner stack, and `IdleLimit` (try `30` to `60`) to how long a task waits for
-the next job. Each runner stack decides this for its own runner; the hosted-runners stack has no
-reuse setting. A task that never gets a job is removed 5 minutes after it starts, with or without `Reuse`.
-The default runner does not reuse tasks.
+set `Reuse` to `true` on a runner stack. Each runner stack decides this for its own runner; the
+hosted-runners stack has no reuse setting. The default runner does not reuse tasks.
+
+`IdleLimit` (`1` to `300` seconds, default `30`) is how long an idle task waits for a job before it
+stops: for its first job, with or without `Reuse`, and with `Reuse` for each next one. The default
+runner waits `30` seconds.
 
 The stack parameter was called `ReuseIdleSeconds` before. When updating an existing stack
 set to this template, drop `ReuseIdleSeconds` and set `IdleLimit` on the runner stack to the same value in the
@@ -216,9 +218,9 @@ same update, or CloudFormation rejects the unknown parameter.
 - The task exits instead if the job changed the system (`apt install`, edits
   under `/etc`, `/usr` or `/opt`), after 20 jobs or an hour, or when no job
   arrives in time.
-- With reuse on, any runner that never gets a job is removed after
-  5 minutes. The reuse Lambda deletes it on GitHub first, which GitHub refuses
-  if a job has just been assigned.
+- A runner that gets no job within `IdleLimit` is removed. The reuse Lambda
+  deletes it on GitHub first, which GitHub refuses if a job has just been
+  assigned.
 - Scale-up gives an idle reused runner 20 seconds to take a new job, then starts
   a task if the job is still queued.
 - **Not a security boundary.** Jobs can use `sudo`, so a hostile job can defeat

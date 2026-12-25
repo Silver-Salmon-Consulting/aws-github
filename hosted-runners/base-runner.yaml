@@ -50,7 +50,7 @@ Metadata:
       Reuse:
         default: Let a task run more than one job
       IdleLimit:
-        default: Seconds an idle reused task waits for the next job
+        default: Seconds an idle task waits for a job
       ManagedPolicyArns:
         default: Managed policies for the job's AWS permissions (blank = none)
 
@@ -141,18 +141,17 @@ Parameters:
     Default: "false"
     AllowedValues: ["true", "false"]
     Description: >-
-      "true" lets a task of this runner run more than one job, and wait IdleLimit seconds
-      for the next. Only for trusted workflows. A task that never gets a job is removed
-      5 minutes after it starts, with or without Reuse.
+      "true" lets a task of this runner run more than one job. Only for trusted
+      workflows.
 
   IdleLimit:
     Type: Number
     Default: 30
     MinValue: 1
-    MaxValue: 900
+    MaxValue: 300
     Description: >-
-      Seconds an idle task of this runner waits for the next job before it stops. Only
-      used when Reuse is "true".
+      Seconds an idle task of this runner waits for a job before it stops: for its first
+      job, with or without Reuse, and with Reuse for each next one.
 
   ManagedPolicyArns:
     Type: CommaDelimitedList

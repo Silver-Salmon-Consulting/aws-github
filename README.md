@@ -96,6 +96,7 @@ docker buildx build --platform linux/amd64 -t <RunnerRepositoryUri>:latest --pus
 | `EphemeralStorageGiB` | `30` | Task disk of the default runner |
 | `UseFargateSpot` | `false` | Default runner on Spot: cheaper, but interruptions fail the running job |
 | `MaxRunners` | `10` | Concurrent task cap; extra jobs wait in SQS |
+| `WatchdogSeconds` | `120` | How long after starting a runner scale-up looks at the job again; `0` = off. See [The watchdog](#the-watchdog) |
 | `MaxRunnerSeconds` | `21600` | Hard per-task time limit (also reaps runners that never get a job) |
 | `RunnerManagedPolicyArn` | blank | Managed policy giving jobs AWS permissions |
 | `NatMode` | `SingleNat` | `SingleNat` = private subnets + one NAT (~$32/month idle); `PublicIp` = public subnets, no NAT, no idle cost, still no inbound |
@@ -197,6 +198,26 @@ others are refused and start nothing (the log says `a runner for it is already r
 If the first region cannot start its task (for example it is at `MaxRunners`), it removes
 the runner again and the job is retried, so a failure does not strand the job. This
 needs the regions to use the same GitHub organization or repository and the same runner group.
+
+### The watchdog
+
+A runner can give up before GitHub hands it the job: it waits only `IdleLimit` seconds for
+its first job and then removes itself, and the queue message that started it is already
+gone, so nothing would start another and the job stays queued. After starting a runner,
+the scale-up Lambda therefore puts a check for the job on the job queue, to arrive
+`WatchdogSeconds` later. There is no other Lambda: the checks are delayed messages that the
+same scale-up Lambda reads. A check:
+
+- does nothing if the job is running or finished;
+- if the job is still queued and a runner named for it is online, leaves it and checks
+  again later;
+- if the runner is gone, or was registered but never connected (a check removes that
+  registration, which frees the name), starts a new runner. That runner waits for its
+  first job at least `WatchdogSeconds` (up to 300).
+
+It checks up to 5 times, then stops. The log lines are `job <id> is <status> - check <n> done`
+and `removed runner fargate-<id> that never connected`. In a multi-region setup the region
+that was refused (see above) checks too, in case the other region's runner fails.
 
 ### Reusing runners
 

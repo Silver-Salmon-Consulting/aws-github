@@ -38,6 +38,7 @@ Metadata:
           default: Scaling
         Parameters:
           - MaxRunners
+          - WatchdogSeconds
       - Label:
           default: Network
         Parameters:
@@ -257,6 +258,18 @@ Parameters:
     Description: >-
       Upper bound on concurrent runner tasks. Excess jobs wait in SQS (up to
       about an hour) until a slot frees up.
+
+  WatchdogSeconds:
+    Type: Number
+    Default: 120
+    MinValue: 0
+    MaxValue: 900
+    Description: >-
+      After scale-up starts a runner for a job, it looks at the job again this
+      many seconds later, and again after each wait, up to 5 times. A job that
+      is still queued gets a new runner, so a runner that gave up before GitHub
+      handed it the job does not strand the job. A runner started by a check
+      waits at least this long (up to 300) for its job. 0 = no checks.
 
   VpcCidr:
     Type: String
@@ -1244,6 +1257,10 @@ Resources:
                   - sqs:GetQueueAttributes
                   - sqs:ChangeMessageVisibility
                 Resource: !GetAtt JobQueue.Arn
+              # The watchdog's delayed checks go to the same queue.
+              - Effect: Allow
+                Action: sqs:SendMessage
+                Resource: !GetAtt JobQueue.Arn
               - Effect: Allow
                 Action: ecs:RunTask
                 # The default runner's and every runner stack's task definitions.
@@ -1293,6 +1310,7 @@ Resources:
           RUNNER_GROUP_ID: !Ref RunnerGroupId
           RUNNER_PREFIX: !Sub "${SsmPrefix}"
           MAX_RUNNERS: !Ref MaxRunners
+          WATCHDOG_SECONDS: !Ref WatchdogSeconds
           REUSE_FUNCTION: !Ref ReuseFunction
           QUEUE_URL: !Ref JobQueue
           CLUSTER: !Ref Cluster
@@ -1435,10 +1453,38 @@ Resources:
                       return False
                   page += 1
 
+          WATCHDOG_CHECKS = 5
+
+          def watch(m, check):
+              """Look at the job again later. A runner started for it can give up before
+              GitHub hands it the job, and nothing else would start another."""
+              delay = int(E["WATCHDOG_SECONDS"] or 0)
+              if delay and check < WATCHDOG_CHECKS:
+                  sqs.send_message(
+                      QueueUrl=E["QUEUE_URL"], DelaySeconds=min(delay, 900),
+                      MessageBody=json.dumps({"job_id": m["job_id"], "repo": m["repo"], "check": check + 1}))
+
+          def drop_offline(base, name):
+              """Delete the runner of this name if it never connected, which frees the name. True if deleted."""
+              page = 1
+              while True:
+                  found = gh("GET", base + "/actions/runners?per_page=100&page=%d" % page)["runners"]
+                  for r in found:
+                      if r["name"] == name:
+                          if r["status"] != "offline" or r["busy"]:
+                              return False
+                          gh("DELETE", base + "/actions/runners/%s" % r["id"], ok=(404,))
+                          print("removed runner", name, "that never connected")
+                          return True
+                  if len(found) < 100:
+                      return False
+                  page += 1
+
           def handler(event, context):
               waiting = []  # messages to look at again shortly
               for rec in event["Records"]:
                   m = json.loads(rec["body"])
+                  check = int(m.get("check", 0))  # 0 for a job from the webhook, else a watchdog check
                   job = gh("GET", "/repos/%s/actions/jobs/%s" % (m["repo"], m["job_id"]), ok=(404,))
                   if not job:
                       # A job created a moment ago can be invisible to the API for a
@@ -1461,6 +1507,10 @@ Resources:
                   if (job.get("runner_name") or "").startswith("fargate-reuse-"):
                       print("job", m["job_id"], "ran on a reused runner")
                       continue
+                  # A check only cares about a job that is still waiting.
+                  if check and job["status"] != "queued":
+                      print("job", m["job_id"], "is", job["status"], "- check", check, "done")
+                      continue
                   planned = plan(job["labels"])
                   if not planned:
                       print("skip job", m["job_id"], "- no runner matches", job["labels"])
@@ -1471,7 +1521,8 @@ Resources:
                   # Give an idle reused runner one chance to take the job. It is only
                   # a delay: if the job is still queued next time, a task is started,
                   # so a runner that expires meanwhile cannot strand the job.
-                  if (reuse and int(rec["attributes"]["ApproximateReceiveCount"]) == 1
+                  # (Not for a check: the job has waited long enough already.)
+                  if (reuse and not check and int(rec["attributes"]["ApproximateReceiveCount"]) == 1
                           and spare_runner(base, runner["label"].lower())):
                       print("job", m["job_id"], "- idle runner available, checking again")
                       retry_soon(rec, 20)
@@ -1487,25 +1538,37 @@ Resources:
                   # label already registered a runner for this job, this one is refused
                   # and starts nothing. A runner that is deleted frees the name, so a
                   # retry after a failed start still works.
-                  try:
-                      jit = gh("POST", base + "/actions/runners/generate-jitconfig", {
-                          "name": "fargate-%s" % m["job_id"],
-                          "runner_group_id": int(E["RUNNER_GROUP_ID"]),
-                          "labels": labels})
-                  except RuntimeError as err:
-                      if re.search(r"-> (409|422)\b", str(err)) and "already exists" in str(err).lower():
-                          print("skip job", m["job_id"], "- a runner for it is already registered")
-                          continue
-                      raise
+                  name = "fargate-%s" % m["job_id"]
+                  jit = None
+                  for attempt in (1, 2):
+                      try:
+                          jit = gh("POST", base + "/actions/runners/generate-jitconfig", {
+                              "name": name, "runner_group_id": int(E["RUNNER_GROUP_ID"]), "labels": labels})
+                          break
+                      except RuntimeError as err:
+                          if not (re.search(r"-> (409|422)\b", str(err)) and "already exists" in str(err).lower()):
+                              raise
+                          # A check is at least a watchdog wait after the runner was made, so a
+                          # runner that never connected is a dead registration holding the name.
+                          if check and attempt == 1 and drop_offline(base, name):
+                              continue
+                          break
+                  if not jit:
+                      print("skip job", m["job_id"], "- a runner for it is already registered")
+                      watch(m, check)  # the other stack's runner may not get the job either
+                      continue
                   env = {"RUNNER_JIT_CONFIG": jit["encoded_jit_config"]}
                   # The runner stack sets Reuse and IdleLimit (seconds, 1 to 300).
                   limit = runner.get("idle-limit")
                   if not (isinstance(limit, int) and not isinstance(limit, bool) and limit >= 1):
                       limit = 30
                   limit = min(limit, 300)  # an older runner stack allowed up to 900
+                  # A runner started by a check waits longer for its first job: the job has
+                  # already outlasted one runner.
+                  first = min(max(limit, int(E["WATCHDOG_SECONDS"] or 0)), 300) if check else limit
                   env.update(RUNNER_ID=jit["runner"]["id"], RUNNER_LABEL=runner["label"],
                              REUSE="true" if reuse else "false", REUSE_FUNCTION=E["REUSE_FUNCTION"],
-                             FIRST_IDLE_SECONDS=limit, REUSE_IDLE_SECONDS=limit)
+                             FIRST_IDLE_SECONDS=first, REUSE_IDLE_SECONDS=limit)
                   try:
                       r = ecs.run_task(
                           cluster=E["CLUSTER"], taskDefinition=runner["taskDefinition"], count=1,
@@ -1527,6 +1590,7 @@ Resources:
                       retry_soon(rec)
                       raise RuntimeError("run_task failed: %s" % r["failures"])
                   print("started", r["tasks"][0]["taskArn"], "for job", m["job_id"])
+                  watch(m, check)
               return {"batchItemFailures": waiting}
 
   ScaleUpEventSourceMapping:

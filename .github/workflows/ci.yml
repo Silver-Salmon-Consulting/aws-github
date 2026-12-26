@@ -14,6 +14,7 @@ name: CI
 #   gha-aws-fargate-runner             runner-images/ubuntu-image
 #   gha-aws-fargate-runner-playwright  runner-images/playwright-image, on top of gha-aws-fargate-runner
 #   gha-aws-fargate-runner-claude      runner-images/claude-code-image, on top of gha-aws-fargate-runner
+#   gha-aws-claude-code                runners/claude-code/image, on its own (the claude-code ECS task)
 # A change to ubuntu-image rebuilds all three; a change to versions.env or to this
 # workflow does too. A change to one of the other two folders builds only that image,
 # on the gha-aws-fargate-runner that is already published.
@@ -73,6 +74,9 @@ jobs:
       - name: Lint CloudFormation templates
         run: scripts/lint.sh
 
+      - name: Check that pinned versions agree
+        run: scripts/check-versions.sh
+
       - name: Test the runner Lambdas' GitHub App sign-in
         run: python hosted-runners/tests/app_token_test.py
 
@@ -93,6 +97,7 @@ jobs:
       ubuntu: ${{ steps.changes.outputs.ubuntu }}
       playwright: ${{ steps.changes.outputs.playwright }}
       claude: ${{ steps.changes.outputs.claude }}
+      claudecode: ${{ steps.changes.outputs.claudecode }}
     steps:
       - name: Check out the repository, with its history
         uses: actions/checkout@v5
@@ -154,6 +159,7 @@ jobs:
           decide ubuntu     gha-aws-fargate-runner            "$dir/ubuntu-image" "$dir/versions.env" hosted-runners/tests/entrypoint-test.sh "$workflow"
           decide playwright gha-aws-fargate-runner-playwright "$dir/playwright-image" "$dir/ubuntu-image" "$dir/versions.env" "$workflow"
           decide claude     gha-aws-fargate-runner-claude     "$dir/claude-code-image" "$dir/ubuntu-image" "$dir/versions.env" "$workflow"
+          decide claudecode gha-aws-claude-code               runners/claude-code/image runners/claude-code/versions.env runners/claude-code/tests/entrypoint-test.sh "$workflow"
 
 
   # What every build leg and the publish job share: versions, tags and the platforms.
@@ -167,6 +173,9 @@ jobs:
       tags: ${{ steps.meta.outputs.tags }}
       playwright_tags: ${{ steps.meta.outputs.playwright_tags }}
       claude_tags: ${{ steps.meta.outputs.claude_tags }}
+      claudecode_image: ${{ steps.meta.outputs.claudecode_image }}
+      claudecode_tags: ${{ steps.meta.outputs.claudecode_tags }}
+      claudecode_build_args: ${{ steps.meta.outputs.claudecode_build_args }}
       matrix: ${{ steps.platforms.outputs.matrix }}
       publish: ${{ steps.platforms.outputs.publish }}
       full: ${{ steps.platforms.outputs.full }}
@@ -191,6 +200,9 @@ jobs:
           printf 'build_args<<EOF\n%s\nEOF\n' "$versions" >> "$GITHUB_OUTPUT"
           image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/gha-aws-fargate-runner"
           echo "image=$image" >> "$GITHUB_OUTPUT"
+          claudecode_image="${image%-fargate-runner}-claude-code"
+          echo "claudecode_image=$claudecode_image" >> "$GITHUB_OUTPUT"
+          printf 'claudecode_build_args<<EOF\n%s\nEOF\n' "$(grep -E '^[A-Z_]+=' runners/claude-code/versions.env)" >> "$GITHUB_OUTPUT"
           if [ -n "$PR_NUMBER" ]; then
             tags=("pr$PR_NUMBER")
           elif [ "$GITHUB_REF_TYPE" = tag ]; then
@@ -209,6 +221,9 @@ jobs:
             echo EOF
             echo "claude_tags<<EOF"
             printf "$image-claude:%s\n" "${tags[@]}"
+            echo EOF
+            echo "claudecode_tags<<EOF"
+            printf "$claudecode_image:%s\n" "${tags[@]}"
             echo EOF
           } >> "$GITHUB_OUTPUT"
 
@@ -233,7 +248,7 @@ jobs:
     needs: [validate, plan, changes]
     # Only when validate passed. Everything builds, also when "changes" failed to decide; a tag
     # whose images were all given the tag, or a change that touches none of them, needs no build.
-    if: ${{ !cancelled() && needs.validate.result == 'success' && needs.plan.result == 'success' && (needs.changes.outputs.ubuntu != 'false' || needs.changes.outputs.playwright != 'false' || needs.changes.outputs.claude != 'false') }}
+    if: ${{ !cancelled() && needs.validate.result == 'success' && needs.plan.result == 'success' && (needs.changes.outputs.ubuntu != 'false' || needs.changes.outputs.playwright != 'false' || needs.changes.outputs.claude != 'false' || needs.changes.outputs.claudecode != 'false') }}
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -247,6 +262,7 @@ jobs:
       UBUNTU: ${{ needs.changes.outputs.ubuntu != 'false' }}
       PLAYWRIGHT: ${{ needs.changes.outputs.playwright != 'false' }}
       CLAUDE: ${{ needs.changes.outputs.claude != 'false' }}
+      CLAUDECODE: ${{ needs.changes.outputs.claudecode != 'false' }}
       PUBLISH: ${{ needs.plan.outputs.publish }}
       IMAGE: ${{ needs.plan.outputs.image }}
       # Pushes an image to GHCR by digest, without a tag, when publishing.
@@ -375,17 +391,52 @@ jobs:
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
 
+      # The claude-code ECS task's image (runners/claude-code): no runner, no ubuntu base,
+      # its own versions. Nothing is published unless its entrypoint behaves in the image.
+      - name: Build the claude-code runner image for amd64, to test the entrypoint
+        uses: docker/build-push-action@v7
+        if: env.CLAUDECODE == 'true' && matrix.arch == 'amd64'
+        with:
+          context: runners/claude-code/image
+          platforms: linux/amd64
+          build-args: ${{ needs.plan.outputs.claudecode_build_args }}
+          load: true
+          tags: claude-code-test
+          cache-from: type=gha,scope=claudecode-${{ matrix.arch }}
+
+      - name: Test the claude-code entrypoint
+        if: env.CLAUDECODE == 'true' && matrix.arch == 'amd64'
+        run: DOCKER_BUILDKIT=1 BUILDX_BUILDER=default bash runners/claude-code/tests/entrypoint-test.sh claude-code-test
+
+      - name: Build the claude-code runner image (gha-aws-claude-code)
+        id: claudecode
+        uses: docker/build-push-action@v7
+        if: env.CLAUDECODE == 'true'
+        with:
+          context: runners/claude-code/image
+          platforms: ${{ matrix.platform }}
+          build-args: ${{ needs.plan.outputs.claudecode_build_args }}
+          provenance: false
+          outputs: ${{ env.PUBLISH == 'true' && format('type=image,name={0},push-by-digest=true,name-canonical=true,push=true', needs.plan.outputs.claudecode_image) || '' }}
+          cache-from: type=gha,scope=claudecode-${{ matrix.arch }}
+          cache-to: ${{ github.ref == 'refs/heads/main' && format('type=gha,scope=claudecode-{0},mode=max,ignore-error=true', matrix.arch) || '' }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+
       - name: Keep the digests of the pushed images
         if: env.PUBLISH == 'true'
         env:
           UBUNTU_DIGEST: ${{ steps.ubuntu.outputs.digest }}
           PLAYWRIGHT_DIGEST: ${{ steps.playwright.outputs.digest }}
           CLAUDE_DIGEST: ${{ steps.claude.outputs.digest }}
+          CLAUDECODE_DIGEST: ${{ steps.claudecode.outputs.digest }}
         run: |
           mkdir digests
           [ -z "$UBUNTU_DIGEST" ]     || printf '%s' "$UBUNTU_DIGEST" > digests/ubuntu
           [ -z "$PLAYWRIGHT_DIGEST" ] || printf '%s' "$PLAYWRIGHT_DIGEST" > digests/playwright
           [ -z "$CLAUDE_DIGEST" ]     || printf '%s' "$CLAUDE_DIGEST" > digests/claude
+          [ -z "$CLAUDECODE_DIGEST" ] || printf '%s' "$CLAUDECODE_DIGEST" > digests/claudecode
           ls digests
 
       - name: Upload the digests
@@ -409,9 +460,12 @@ jobs:
       UBUNTU: ${{ needs.changes.outputs.ubuntu != 'false' }}
       PLAYWRIGHT: ${{ needs.changes.outputs.playwright != 'false' }}
       CLAUDE: ${{ needs.changes.outputs.claude != 'false' }}
+      CLAUDECODE: ${{ needs.changes.outputs.claudecode != 'false' }}
       TAGS: ${{ needs.plan.outputs.tags }}
       PLAYWRIGHT_TAGS: ${{ needs.plan.outputs.playwright_tags }}
       CLAUDE_TAGS: ${{ needs.plan.outputs.claude_tags }}
+      CLAUDECODE_IMAGE: ${{ needs.plan.outputs.claudecode_image }}
+      CLAUDECODE_TAGS: ${{ needs.plan.outputs.claudecode_tags }}
     steps:
       - name: Download the digests
         uses: actions/download-artifact@v8
@@ -444,3 +498,4 @@ jobs:
           [ "$UBUNTU" != true ]     || merge "$IMAGE"            ubuntu     "$TAGS"
           [ "$PLAYWRIGHT" != true ] || merge "$IMAGE-playwright" playwright "$PLAYWRIGHT_TAGS"
           [ "$CLAUDE" != true ]     || merge "$IMAGE-claude"     claude     "$CLAUDE_TAGS"
+          [ "$CLAUDECODE" != true ] || merge "$CLAUDECODE_IMAGE" claudecode "$CLAUDECODE_TAGS"

@@ -6,6 +6,8 @@
 The Lambda code is taken out of the runner template and run with boto3 and the GitHub API
 replaced by stand-ins.
 """
+import contextlib
+import io
 import json
 import os
 import sys
@@ -131,13 +133,23 @@ assert not s.started() and not [c for c in s.calls if c[0] == "DELETE"], s.calls
 assert s.scheduled() == [({"job_id": 7, "repo": "org/repo", "check": 1}, 120)], s.scheduled()
 print("ok   a job from the webhook leaves another stack's registration alone, and is checked later")
 
-# The last check starts a runner but queues no more; and 0 turns the watchdog off.
+# The last check starts a runner but queues no more, and says it gave up (the alarm
+# looks for that line); and 0 turns the watchdog off, silently.
+def output(setup, **kwargs):
+    with contextlib.redirect_stdout(io.StringIO()) as out:
+        setup.run(**kwargs)
+    return out.getvalue()
+
+
 s = Setup()
-s.run(check=5)
+log = output(s, check=5)
 assert len(s.started()) == 1 and not s.scheduled()
+assert "watchdog gave up on job 7: still queued after 5 checks" in log, log
+s = Setup()
+assert "gave up" not in output(s, check=4), "an earlier check is not the last"
 s = Setup(watchdog="0")
-s.run()
-assert len(s.started()) == 1 and not s.scheduled()
-print("ok   checks stop after the fifth, and WatchdogSeconds 0 turns them off")
+log = output(s)
+assert len(s.started()) == 1 and not s.scheduled() and "gave up" not in log, log
+print("ok   checks stop after the fifth with a log line for the alarm, and WatchdogSeconds 0 turns them off")
 
 print("All checks passed")

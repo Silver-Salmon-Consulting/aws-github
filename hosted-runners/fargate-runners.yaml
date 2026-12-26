@@ -1463,6 +1463,9 @@ Resources:
                   sqs.send_message(
                       QueueUrl=E["QUEUE_URL"], DelaySeconds=min(delay, 900),
                       MessageBody=json.dumps({"job_id": m["job_id"], "repo": m["repo"], "check": check + 1}))
+              elif delay:
+                  # The alarm WatchdogGaveUpAlarm looks for this line.
+                  print("watchdog gave up on job %s: still queued after %d checks" % (m["job_id"], check))
 
           def drop_offline(base, name):
               """Delete the runner of this name if it never connected, which frees the name. True if deleted."""
@@ -1629,6 +1632,61 @@ Resources:
       Dimensions:
         - { Name: FunctionName, Value: !Ref ScaleUpFunction }
       Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
+      OKActions: [!Ref AlarmTopic]
+
+  # The watchdog logs "watchdog gave up on job <id>" when a job is still queued after
+  # its last check: no runner took it, so it waits until someone re-runs it.
+  WatchdogGaveUpFilter:
+    Type: AWS::Logs::MetricFilter
+    Condition: HasAlarmEmail
+    Properties:
+      LogGroupName: !Ref ScaleUpLogGroup
+      FilterPattern: '"watchdog gave up"'
+      MetricTransformations:
+        - MetricNamespace: !Sub "${AWS::StackName}/Runners"
+          MetricName: WatchdogGaveUp
+          MetricValue: "1"
+          DefaultValue: 0
+
+  WatchdogGaveUpAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: HasAlarmEmail
+    Properties:
+      AlarmDescription: >-
+        A job stayed queued through every watchdog check, so no runner took it. Find
+        "watchdog gave up" in the scale-up Lambda's log group, then re-run the job.
+      Namespace: !Sub "${AWS::StackName}/Runners"
+      MetricName: WatchdogGaveUp
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
+      OKActions: [!Ref AlarmTopic]
+
+  # Webhook deliveries and jobs that failed over and over land in the dead letter
+  # queue, where they wait two weeks. Nothing reads it, so say when one arrives.
+  DeadLetterQueueAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: HasAlarmEmail
+    Properties:
+      AlarmDescription: >-
+        A job or a webhook delivery ended up in the dead letter queue, so a job may
+        never get a runner. Read the message in the queue (see the DeadLetterQueueUrl
+        output) and the scale-up and webhook log groups.
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - { Name: QueueName, Value: !GetAtt JobDeadLetterQueue.QueueName }
+      Statistic: Maximum
       Period: 300
       EvaluationPeriods: 1
       Threshold: 1

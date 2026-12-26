@@ -126,12 +126,17 @@ token for most of its hour. The key is held in the same Secrets Manager secret t
 used to be in. Switching an existing stack is a parameter update; the old token can then
 be revoked.
 
-### Alarm
+### Alarms
 
-With `AlarmEmail` set, the stack creates an SNS topic and a CloudWatch alarm on the
-scale-up Lambda's `Errors`: one error in five minutes sends an email, and another when
-it clears. Confirm the subscription in the email AWS sends first. About $0.10 a month for
-the alarm (a few alarms are free); the first thing to read is the Lambda's log group.
+With `AlarmEmail` set, the stack creates an SNS topic and three CloudWatch alarms. Each sends
+an email when it fires and another when it clears. Confirm the subscription in the email AWS
+sends first. About $0.10 a month per alarm (a few alarms are free).
+
+| Alarm | Fires when | Read next |
+|---|---|---|
+| scale-up errors | the scale-up Lambda's `Errors` is 1 or more in five minutes | the Lambda's log group |
+| watchdog gave up | a job stayed queued through all [watchdog](#the-watchdog) checks (log line `watchdog gave up on job <id>`) | the scale-up log group; then re-run the job |
+| dead letter queue | a message is in the dead letter queue (`DeadLetterQueueUrl` output) | the message, and the scale-up and webhook log groups |
 
 ### Runners
 
@@ -215,8 +220,8 @@ same scale-up Lambda reads. A check:
   registration, which frees the name), starts a new runner. That runner waits for its
   first job at least `WatchdogSeconds` (up to 300).
 
-It checks up to 5 times, then stops. The log lines are `job <id> is <status> - check <n> done`
-and `removed runner fargate-<id> that never connected`. In a multi-region setup the region
+It checks up to 5 times, then stops. The log lines are `job <id> is <status> - check <n> done`,
+`removed runner fargate-<id> that never connected` and, after the last check, `watchdog gave up on job <id>`, which the alarms table above watches for. In a multi-region setup the region
 that was refused (see above) checks too, in case the other region's runner fails.
 
 ### Reusing runners

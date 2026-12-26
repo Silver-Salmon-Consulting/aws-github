@@ -79,6 +79,9 @@ jobs:
       - name: Test how the runner Lambdas match jobs to runners
         run: python hosted-runners/tests/runner_match_test.py
 
+      - name: Test the scale-up Lambda's watchdog
+        run: python hosted-runners/tests/watchdog_test.py
+
   # Decides which images need building. An image needs it when anything it is made of
   # changed since the comparison point: the base of a pull request, the previous commit
   # of main, or, for a tag, the commit the latest image was built from. The weekly run

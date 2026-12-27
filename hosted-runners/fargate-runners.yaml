@@ -1467,20 +1467,28 @@ Resources:
                   # The alarm WatchdogGaveUpAlarm looks for this line.
                   print("watchdog gave up on job %s: still queued after %d checks" % (m["job_id"], check))
 
-          def drop_offline(base, name):
-              """Delete the runner of this name if it never connected, which frees the name. True if deleted."""
-              page = 1
+          def runner_name(job_id, check):
+              """Each stage has a name of its own: the webhook's, then one per check. GitHub allows one
+              runner of a name, which is what makes two stacks with the same label start one task between
+              them, and a name of its own keeps a stage from meeting the previous stage's registration."""
+              return "fargate-%s" % job_id if not check else "fargate-%s-c%d" % (job_id, check)
+
+          def earlier_runners(base, job_id, check):
+              """Look at the runners earlier stages registered for this job: delete the ones that never
+              connected (at least a watchdog wait old by now), and say whether one is still alive."""
+              names = {runner_name(job_id, c) for c in range(check)}
+              alive, page = False, 1
               while True:
                   found = gh("GET", base + "/actions/runners?per_page=100&page=%d" % page)["runners"]
                   for r in found:
-                      if r["name"] == name:
-                          if r["status"] != "offline" or r["busy"]:
-                              return False
-                          gh("DELETE", base + "/actions/runners/%s" % r["id"], ok=(404,))
-                          print("removed runner", name, "that never connected")
-                          return True
+                      if r["name"] in names:
+                          if r["status"] == "offline" and not r["busy"]:
+                              gh("DELETE", base + "/actions/runners/%s" % r["id"], ok=(404,))
+                              print("removed runner", r["name"], "that never connected")
+                          else:
+                              alive = True
                   if len(found) < 100:
-                      return False
+                      return alive
                   page += 1
 
           def handler(event, context):
@@ -1536,27 +1544,23 @@ Resources:
                   if running >= int(E["MAX_RUNNERS"]):
                       retry_soon(rec)
                       raise RuntimeError("at MAX_RUNNERS (%d), retry later" % running)
-                  # The runner is named after the job, and GitHub allows one runner of a
-                  # name. So when another stack (say, in another region) with the same
-                  # label already registered a runner for this job, this one is refused
-                  # and starts nothing. A runner that is deleted frees the name, so a
-                  # retry after a failed start still works.
-                  name = "fargate-%s" % m["job_id"]
-                  jit = None
-                  for attempt in (1, 2):
-                      try:
-                          jit = gh("POST", base + "/actions/runners/generate-jitconfig", {
-                              "name": name, "runner_group_id": int(E["RUNNER_GROUP_ID"]), "labels": labels})
-                          break
-                      except RuntimeError as err:
-                          if not (re.search(r"-> (409|422)\b", str(err)) and "already exists" in str(err).lower()):
-                              raise
-                          # A check is at least a watchdog wait after the runner was made, so a
-                          # runner that never connected is a dead registration holding the name.
-                          if check and attempt == 1 and drop_offline(base, name):
-                              continue
-                          break
-                  if not jit:
+                  # The runner is named after the job (and the check), and GitHub allows one runner of
+                  # a name. So when another stack (say, in another region) with the same label
+                  # already registered a runner for this job at this stage, this one is refused
+                  # and starts nothing. A runner that is deleted frees the name, so a retry after
+                  # a failed start still works.
+                  if check and earlier_runners(base, m["job_id"], check):
+                      # An earlier runner is online (or busy with another job) and may still take this one.
+                      print("job", m["job_id"], "- a runner for it is still alive, checking again")
+                      watch(m, check)
+                      continue
+                  try:
+                      jit = gh("POST", base + "/actions/runners/generate-jitconfig", {
+                          "name": runner_name(m["job_id"], check),
+                          "runner_group_id": int(E["RUNNER_GROUP_ID"]), "labels": labels})
+                  except RuntimeError as err:
+                      if not (re.search(r"-> (409|422)\b", str(err)) and "already exists" in str(err).lower()):
+                          raise
                       print("skip job", m["job_id"], "- a runner for it is already registered")
                       watch(m, check)  # the other stack's runner may not get the job either
                       continue

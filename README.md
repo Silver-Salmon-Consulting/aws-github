@@ -214,14 +214,17 @@ the scale-up Lambda therefore puts a check for the job on the job queue, to arri
 same scale-up Lambda reads. A check:
 
 - does nothing if the job is running or finished;
-- if the job is still queued and a runner named for it is online, leaves it and checks
-  again later;
-- if the runner is gone, or was registered but never connected (a check removes that
-  registration, which frees the name), starts a new runner. That runner waits for its
-  first job at least `WatchdogSeconds` (up to 300).
+- looks at the runners earlier stages registered for the job (`fargate-<job id>`, then
+  `fargate-<job id>-c<n>`). One that never connected is deleted: it is at least
+  `WatchdogSeconds` old by then. If one is online or busy, it may still take the job, so the
+  check starts nothing and looks again later;
+- otherwise, with the job still queued, starts a new runner under a name of its own,
+  `fargate-<job id>-c<n>`. It never meets an earlier registration, and never deletes the one
+  for the stage it is starting: in a multi-region setup the other region may have made it a
+  moment ago. That runner waits for its first job at least `WatchdogSeconds` (up to 300).
 
 It checks up to 5 times, then stops. The log lines are `job <id> is <status> - check <n> done`,
-`removed runner fargate-<id> that never connected` and, after the last check, `watchdog gave up on job <id>`, which the alarms table above watches for. In a multi-region setup the region
+`removed runner fargate-<id> that never connected` (the previous stage's) and, after the last check, `watchdog gave up on job <id>`, which the alarms table above watches for. In a multi-region setup the region
 that was refused (see above) checks too, in case the other region's runner fails.
 
 ### Reusing runners

@@ -34,9 +34,11 @@ class Env(dict):
 
 
 class Setup:
-    """The Lambda with a job in the given state, and a record of what it did."""
+    """The Lambda with a job in the given state, and a record of what it did.
 
-    def __init__(self, job_status="queued", registration="free", watchdog="120"):
+    registered maps the names of runners that already exist on GitHub to their status."""
+
+    def __init__(self, job_status="queued", registered=None, watchdog="120"):
         with open(TEMPLATE) as f:
             code = yaml.load(f, Loader)["Resources"]["ScaleUpFunction"]["Properties"]["Code"]["ZipFile"]
         self.boto3 = mock.MagicMock()
@@ -50,7 +52,7 @@ class Setup:
         self.names = {}
         with mock.patch.dict(sys.modules, {"boto3": self.boto3}), mock.patch.object(os, "environ", env):
             exec(compile(code, "ScaleUpFunction", "exec"), self.names)
-        self.job_status, self.registration, self.calls = job_status, registration, []
+        self.job_status, self.registered, self.calls, self.deleted = job_status, dict(registered or {}), [], []
         self.names["gh"] = self.gh
         self.names["runners"] = lambda: {"maa-small": RUNNER}
 
@@ -59,13 +61,19 @@ class Setup:
         if method == "GET" and "/actions/jobs/" in path:
             return {"id": 7, "status": self.job_status, "labels": ["maa-small"], "runner_id": None}
         if method == "POST" and path.endswith("/generate-jitconfig"):
-            if self.registration in ("online", "offline"):
-                raise RuntimeError("GitHub POST %s -> 409 b'Already exists with the name fargate-7'" % path)
+            if body["name"] in self.registered:
+                raise RuntimeError("GitHub POST %s -> 409 b'Already exists with the name %s'" % (path, body["name"]))
+            self.registered[body["name"]] = "offline"
+            self.new = body["name"]
             return {"encoded_jit_config": "jit", "runner": {"id": 99}}
         if method == "GET" and "/actions/runners" in path:
-            return {"runners": [{"id": 5, "name": "fargate-7", "status": self.registration, "busy": False}]}
+            return {"runners": [{"id": i, "name": n, "status": st, "busy": False}
+                                for i, (n, st) in enumerate(self.registered.items())]}
         if method == "DELETE":
-            self.registration = "free"
+            i = int(path.rsplit("/", 1)[1])
+            name = list(self.registered)[i]
+            self.deleted.append(name)
+            del self.registered[name]
             return None
         raise AssertionError((method, path))
 
@@ -89,11 +97,15 @@ class Setup:
         return {e["name"]: e["value"] for e in overrides}
 
 
-# A job from the webhook: a runner starts, and the first check is queued.
+def next_check(n):
+    return [({"job_id": 7, "repo": "org/repo", "check": n}, 120)]
+
+
+# A job from the webhook: a runner named for the job starts, and the first check is queued.
 s = Setup()
 s.run()
-assert len(s.started()) == 1
-assert s.scheduled() == [({"job_id": 7, "repo": "org/repo", "check": 1}, 120)], s.scheduled()
+assert len(s.started()) == 1 and s.new == "fargate-7", s.new
+assert s.scheduled() == next_check(1), s.scheduled()
 assert s.idle_env()["FIRST_IDLE_SECONDS"] == "30", s.idle_env()
 print("ok   a started runner is followed by a check 120 s later")
 
@@ -104,33 +116,46 @@ for status in ("in_progress", "completed"):
     assert not s.started() and not s.scheduled(), (status, s.scheduled())
 print("ok   a check does nothing for a job that is running or done")
 
-# A check finds the job still queued and the runner gone: start another, wait longer for its job.
+# A check finds the job still queued and the runner gone: a new runner with a name of its
+# own, and a longer wait for its first job.
 s = Setup()
 s.run(check=1)
-assert len(s.started()) == 1
-assert s.scheduled() == [({"job_id": 7, "repo": "org/repo", "check": 2}, 120)], s.scheduled()
+assert len(s.started()) == 1 and s.new == "fargate-7-c1", s.new
+assert s.scheduled() == next_check(2), s.scheduled()
 assert s.idle_env()["FIRST_IDLE_SECONDS"] == "120", s.idle_env()
-print("ok   a check starts a new runner for a job that is still queued, and waits longer for it")
+print("ok   a check starts a new runner, with a name of its own, for a job that is still queued")
 
-# Still queued, and the runner of that name is online (the task is up, or another stack's): leave it, check again.
-s = Setup(registration="online")
+# An earlier stage's runner is still online (or busy): it may yet take the job, so start
+# nothing and check again.
+for earlier, check in (({"fargate-7": "online"}, 1), ({"fargate-7-c1": "online"}, 2), ({"fargate-7": "online"}, 3)):
+    s = Setup(registered=earlier)
+    s.run(check=check)
+    assert not s.deleted and not s.started(), (earlier, s.deleted)
+    assert s.scheduled() == next_check(check + 1), s.scheduled()
+print("ok   a check leaves an online runner of an earlier stage alone and checks again")
+
+# An earlier stage's runner never connected: remove it, and start another.
+s = Setup(registered={"fargate-7": "offline"})
 s.run(check=1)
-assert not s.started() and not [c for c in s.calls if c[0] == "DELETE"], s.calls
-assert s.scheduled() == [({"job_id": 7, "repo": "org/repo", "check": 2}, 120)], s.scheduled()
-print("ok   a check leaves an online runner alone and checks again")
+assert s.deleted == ["fargate-7"] and len(s.started()) == 1 and s.new == "fargate-7-c1", (s.deleted, s.new)
+s = Setup(registered={"fargate-7-c3": "offline"})
+s.run(check=4)
+assert s.deleted == ["fargate-7-c3"] and s.new == "fargate-7-c4", (s.deleted, s.new)
+print("ok   a check removes an earlier stage's registration that never connected")
 
-# Still queued, and the registration never connected: remove it and register again.
-s = Setup(registration="offline")
-s.run(check=1)
-assert ("DELETE", "/orgs/org/actions/runners/5") in s.calls, s.calls
-assert len(s.started()) == 1 and s.scheduled()[0][0]["check"] == 2
-print("ok   a check replaces a registration that never connected")
+# Another stack (another region) registered this stage's name a moment ago, so it is
+# offline and not yet connected. It is not ours to delete: skip, and check again.
+for status in ("offline", "online"):
+    s = Setup(registered={"fargate-7-c1": status})
+    s.run(check=1)
+    assert not s.deleted and not s.started(), (s.deleted, s.started())
+    assert s.scheduled() == next_check(2), s.scheduled()
+print("ok   a check never deletes the registration another stack made for the same stage")
 
-# The first message never deletes: another stack's runner may be starting up.
-s = Setup(registration="offline")
+# The first message works the same way: another stack's registration is left alone.
+s = Setup(registered={"fargate-7": "offline"})
 s.run()
-assert not s.started() and not [c for c in s.calls if c[0] == "DELETE"], s.calls
-assert s.scheduled() == [({"job_id": 7, "repo": "org/repo", "check": 1}, 120)], s.scheduled()
+assert not s.deleted and not s.started() and s.scheduled() == next_check(1), (s.deleted, s.scheduled())
 print("ok   a job from the webhook leaves another stack's registration alone, and is checked later")
 
 # The last check starts a runner but queues no more, and says it gave up (the alarm

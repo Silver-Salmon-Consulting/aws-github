@@ -1581,9 +1581,11 @@ Resources:
                   if not (isinstance(limit, int) and not isinstance(limit, bool) and limit >= 1):
                       limit = 30
                   limit = min(limit, 300)  # an older runner stack allowed up to 900
-                  # A runner started by a check waits longer for its first job: the job has
-                  # already outlasted one runner.
-                  first = min(max(limit, int(E["WATCHDOG_SECONDS"] or 0)), 300) if check else limit
+                  # GitHub usually hands a queued job to a listening runner within seconds, but
+                  # sometimes takes 20 to 90 s. A runner that waited only IdleLimit for its first
+                  # job would leave first and strand it, so the first wait is at least
+                  # WatchdogSeconds. IdleLimit still applies after a job and to a reused runner.
+                  first = min(max(limit, int(E["WATCHDOG_SECONDS"] or 0)), 300)
                   env.update(RUNNER_ID=jit["runner"]["id"], RUNNER_LABEL=runner["label"],
                              REUSE="true" if reuse else "false", REUSE_FUNCTION=E["REUSE_FUNCTION"],
                              FIRST_IDLE_SECONDS=first, REUSE_IDLE_SECONDS=limit)

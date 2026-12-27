@@ -206,10 +206,12 @@ needs the regions to use the same GitHub organization or repository and the same
 
 ### The watchdog
 
-A runner can give up before GitHub hands it the job: it waits only `IdleLimit` seconds for
-its first job and then removes itself, and the queue message that started it is already
-gone, so nothing would start another and the job stays queued. After starting a runner,
-the scale-up Lambda therefore puts a check for the job on the job queue, to arrive
+GitHub usually hands a queued job to a listening runner within a few seconds, but sometimes
+takes 20 to 90 s. A runner that gives up first removes itself, and the queue message that
+started it is already gone, so nothing would start another and the job stays queued. So every
+runner scale-up starts waits for its first job at least `WatchdogSeconds` (up to 300), even when
+`IdleLimit` is shorter; `IdleLimit` applies after a job. As a backstop, after starting a runner
+the scale-up Lambda puts a check for the job on the job queue, to arrive
 `WatchdogSeconds` later. There is no other Lambda: the checks are delayed messages that the
 same scale-up Lambda reads. A check:
 
@@ -221,7 +223,7 @@ same scale-up Lambda reads. A check:
 - otherwise, with the job still queued, starts a new runner under a name of its own,
   `fargate-<job id>-c<n>`. It never meets an earlier registration, and never deletes the one
   for the stage it is starting: in a multi-region setup the other region may have made it a
-  moment ago. That runner waits for its first job at least `WatchdogSeconds` (up to 300).
+  moment ago.
 
 It checks up to 5 times, then stops. The log lines are `job <id> is <status> - check <n> done`,
 `removed runner fargate-<id> that never connected` (the previous stage's) and, after the last check, `watchdog gave up on job <id>`, which the alarms table above watches for. In a multi-region setup the region
@@ -234,8 +236,9 @@ set `Reuse` to `true` on a runner stack. Each runner stack decides this for its 
 hosted-runners stack has no reuse setting. The default runner does not reuse tasks.
 
 `IdleLimit` (`1` to `300` seconds, default `30`) is how long an idle task waits for a job before it
-stops: for its first job, with or without `Reuse`, and with `Reuse` for each next one. The default
-runner waits `30` seconds.
+stops: with `Reuse`, for each job after the first. The first job is awaited for at least
+`WatchdogSeconds` (see the watchdog), whatever `IdleLimit` is. The default runner waits `30` seconds
+between jobs.
 
 The stack parameter was called `ReuseIdleSeconds` before. When updating an existing stack
 set to this template, drop `ReuseIdleSeconds` and set `IdleLimit` on the runner stack to the same value in the

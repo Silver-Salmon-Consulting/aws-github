@@ -106,8 +106,9 @@ s = Setup()
 s.run()
 assert len(s.started()) == 1 and s.new == "fargate-7", s.new
 assert s.scheduled() == next_check(1), s.scheduled()
-assert s.idle_env()["FIRST_IDLE_SECONDS"] == "30", s.idle_env()
-print("ok   a started runner is followed by a check 120 s later")
+assert s.idle_env()["FIRST_IDLE_SECONDS"] == "120", s.idle_env()
+assert s.idle_env()["REUSE_IDLE_SECONDS"] == "30", s.idle_env()
+print("ok   a started runner is followed by a check 120 s later, and waits that long for its first job")
 
 # A check finds the job running or done: nothing to do, and no more checks.
 for status in ("in_progress", "completed"):

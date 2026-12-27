@@ -1442,16 +1442,24 @@ Resources:
                   QueueUrl=E["QUEUE_URL"], ReceiptHandle=rec["receiptHandle"], VisibilityTimeout=seconds)
 
           def spare_runner(base, label):
-              """Is a reused runner with this label online and waiting?"""
+              """The name of a reused runner with this label that is online and waiting, or None."""
               page = 1
               while True:
                   found = gh("GET", base + "/actions/runners?per_page=100&page=%d" % page)["runners"]
-                  if any(r["status"] == "online" and not r["busy"] and r["name"].startswith("fargate-reuse-")
-                         and label in [x["name"].lower() for x in r["labels"]] for r in found):
-                      return True
+                  for r in found:
+                      if (r["status"] == "online" and not r["busy"] and r["name"].startswith("fargate-reuse-")
+                              and label in [x["name"].lower() for x in r["labels"]]):
+                          return r["name"]
                   if len(found) < 100:
-                      return False
+                      return None
                   page += 1
+
+          def job_age(job):
+              """Seconds since GitHub created the job, for the log."""
+              try:
+                  return int(time.time() - calendar.timegm(time.strptime(job["created_at"], "%Y-%m-%dT%H:%M:%SZ")))
+              except (KeyError, ValueError, TypeError):
+                  return -1
 
           WATCHDOG_CHECKS = 5
 
@@ -1533,9 +1541,12 @@ Resources:
                   # a delay: if the job is still queued next time, a task is started,
                   # so a runner that expires meanwhile cannot strand the job.
                   # (Not for a check: the job has waited long enough already.)
-                  if (reuse and not check and int(rec["attributes"]["ApproximateReceiveCount"]) == 1
-                          and spare_runner(base, runner["label"].lower())):
-                      print("job", m["job_id"], "- idle runner available, checking again")
+                  spare = None
+                  if reuse and not check and int(rec["attributes"]["ApproximateReceiveCount"]) == 1:
+                      spare = spare_runner(base, runner["label"].lower())
+                  if spare:
+                      print("job", m["job_id"], "- idle runner", spare, "available, checking again; job age",
+                            job_age(job), "s")
                       retry_soon(rec, 20)
                       waiting.append({"itemIdentifier": rec["messageId"]})
                       continue
@@ -1596,7 +1607,8 @@ Resources:
                       gh("DELETE", base + "/actions/runners/%s" % jit["runner"]["id"], ok=(404,))
                       retry_soon(rec)
                       raise RuntimeError("run_task failed: %s" % r["failures"])
-                  print("started", r["tasks"][0]["taskArn"], "for job", m["job_id"])
+                  print("started", r["tasks"][0]["taskArn"], "for job", m["job_id"], "check", check,
+                        "job age", job_age(job), "s")
                   watch(m, check)
               return {"batchItemFailures": waiting}
 

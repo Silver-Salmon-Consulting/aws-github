@@ -1,7 +1,8 @@
 name: Update runner image versions
 
 # Looks up newer releases of what goes into the runner images
-# (hosted-runners/runner-images/versions.env) and opens a pull request. Merging it
+# (hosted-runners/runner-images/versions.env and runners/claude-code/versions.env) and
+# opens a pull request. Merging it
 # rebuilds "latest"; tag the repository to release a fixed version. GitHub stops
 # sending jobs to runners that fall too far behind, so merge these promptly.
 #

@@ -1,0 +1,311 @@
+AWSTemplateFormatVersion: "2010-09-09"
+
+Description: >-
+  Claude Code for GitHub workflows: a task role and a task definition with two containers,
+  claude and a GitHub MCP server sidecar. A workflow starts a task with a prompt and a
+  GitHub token, and Claude works on GitHub with whatever that token allows.
+
+# One stack per Claude setup. The hosted-runners stack (fargate-runners.yaml) must exist
+# first; its RunnerSsmPrefix output is this stack's SsmPrefix. Where the task runs (execution
+# role, log group) is read from SSM under <SsmPrefix>/infra/, as base-runner.yaml does.
+#
+# How a run works:
+#   1. The workflow writes its GitHub token (GITHUB_TOKEN, or an App installation token)
+#      to the SecureString <TokenPrefix>/<run id>, then calls ecs run-task on this task
+#      definition with environment overrides CLAUDE_PROMPT and CLAUDE_TOKEN_PARAMETER (the
+#      parameter NAME, not the token; overrides show in DescribeTasks and CloudTrail).
+#   2. The claude container's entrypoint reads and deletes that parameter, exports
+#      GITHUB_TOKEN, writes an MCP config that points at http://localhost:<McpPort>/ with
+#      an Authorization header from GITHUB_TOKEN, and runs claude -p "$CLAUDE_PROMPT".
+#   3. The sidecar holds no credential. It uses the token each request brings, so Claude
+#      can do what the token allows and nothing more. McpReadOnly and McpToolsets narrow
+#      that further, whatever the token allows.
+# Claude signs in one of two ways. With BedrockModelArns the task role calls Bedrock and no
+# key is stored. With it blank, the workflow supplies CLAUDE_CODE_OAUTH_TOKEN (or, to keep it
+# out of the task overrides, CLAUDE_OAUTH_PARAMETER, a SecureString the entrypoint reads and
+# deletes). A workflow may also pass the GitHub token itself as CLAUDE_GH_TOKEN, a PAT for
+# example, though an override is visible in DescribeTasks and CloudTrail.
+
+# ---------------------------------------------------------------------------
+# Metadata
+# ---------------------------------------------------------------------------
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label:
+          default: Claude
+        Parameters:
+          - SsmPrefix
+          - Image
+          - CpuArchitecture
+          - BedrockModelArns
+          - TokenPrefix
+      - Label:
+          default: GitHub MCP server
+        Parameters:
+          - McpImage
+          - McpPort
+          - McpReadOnly
+          - McpToolsets
+      - Label:
+          default: Size
+        Parameters:
+          - Cpu
+          - Memory
+          - EphemeralStorageGiB
+    ParameterLabels:
+      SsmPrefix:
+        default: SSM prefix (RunnerSsmPrefix output of the hosted-runners stack)
+      Image:
+        default: Claude image
+      BedrockModelArns:
+        default: Bedrock models and inference profiles Claude may invoke
+      TokenPrefix:
+        default: SSM path prefix where workflows put their per-run GitHub token
+      McpImage:
+        default: GitHub MCP server image (pin a version)
+      McpReadOnly:
+        default: Read-only MCP tools
+      McpToolsets:
+        default: MCP toolsets
+
+# ---------------------------------------------------------------------------
+# Parameters
+# ---------------------------------------------------------------------------
+Parameters:
+  SsmPrefix:
+    Type: String
+    MaxLength: 100
+    AllowedPattern: "^/[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*$"
+    ConstraintDescription: "The same SSM prefix as the hosted-runners stack: a path that starts with / and has no trailing /, such as /gha-runner/my-runners."
+    Description: >-
+      The SsmPrefix of the hosted-runners stack (its RunnerSsmPrefix output). Only its
+      shared execution role and log group are used.
+
+  Image:
+    Type: String
+    Description: >-
+      Full image URI of the claude container, for the architecture below. It needs Claude
+      Code, the AWS CLI and an entrypoint that does step 2 of the header comment, and
+      CLAUDE_CODE_USE_BEDROCK=1 is set here, not in the image.
+
+  CpuArchitecture:
+    Type: String
+    Default: X86_64
+    AllowedValues: [X86_64, ARM64]
+    Description: Must match the architecture both images were built for.
+
+  BedrockModelArns:
+    Type: CommaDelimitedList
+    Default: ""
+    Description: >-
+      ARNs the task role may bedrock:InvokeModel on, comma-separated: the inference
+      profile Claude uses and the foundation models behind it (a cross-region profile
+      needs the model in each of its regions, so wildcards in the region are normal).
+      BLANK = no Bedrock: Claude signs in with CLAUDE_CODE_OAUTH_TOKEN, which the workflow
+      supplies (a run that has none stops with an error).
+
+  TokenPrefix:
+    Type: String
+    Default: /claude-code/tokens
+    AllowedPattern: "^/[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*$"
+    Description: >-
+      Workflows write <TokenPrefix>/<run id> as a SecureString before run-task. The task
+      role can read and delete parameters under this prefix, and nothing else in SSM.
+
+  McpImage:
+    Type: String
+    Default: ghcr.io/github/github-mcp-server:v2.4.2
+    Description: >-
+      The GitHub MCP server image, pinned to a version tag that matches GITHUB_MCP_SERVER_VERSION
+      in versions.env (the weekly update changes both). Fargate pulls from ghcr.io
+      without credentials, so the subnets need a route to the internet. The image must
+      support the http subcommand and take the token from each request's Authorization
+      header; check that for the version you pin.
+
+  McpPort:
+    Type: Number
+    Default: 8082
+    MinValue: 1024
+    MaxValue: 65535
+    Description: Port of the MCP server on localhost, shared by both containers.
+
+  McpReadOnly:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      "true" leaves out every MCP tool that writes. A token that can write is then not
+      enough for Claude to. Turn off for runs that open PRs, comment or push.
+
+  McpToolsets:
+    Type: String
+    Default: repos,issues,pull_requests
+    Description: >-
+      Comma-separated MCP toolsets to offer (repos, issues, pull_requests, actions,
+      code_security, and so on). Only these tools exist for Claude.
+
+  Cpu:
+    Type: String
+    Default: "1024"
+    AllowedValues: ["512", "1024", "2048", "4096"]
+    Description: >-
+      Fargate CPU units for the whole task. The memory has to be an amount Fargate allows
+      for the CPU, and the stack refuses the others.
+
+  Memory:
+    Type: Number
+    Default: 4096
+    MinValue: 1024
+    MaxValue: 30720
+    Description: >-
+      Memory in MiB for the whole task: 512 = 1024 to 4096; 1024 = 2048 to 8192; 2048 =
+      4096 to 16384; 4096 = 8192 to 30720 (all in steps of 1024).
+
+  EphemeralStorageGiB:
+    Type: Number
+    Default: 30
+    MinValue: 21
+    MaxValue: 200
+    Description: Task ephemeral storage in GiB. It holds the image layers and Claude's checkouts.
+
+# ---------------------------------------------------------------------------
+# Rules
+# ---------------------------------------------------------------------------
+Rules:
+  CpuMemory512:
+    RuleCondition: !Equals [!Ref Cpu, "512"]
+    Assertions:
+      - Assert: !Contains [["1024", "2048", "3072", "4096"], !Ref Memory]
+        AssertDescription: Fargate allows only 1024-4096 MiB of memory with 512 CPU units (in steps of 1024).
+  CpuMemory1024:
+    RuleCondition: !Equals [!Ref Cpu, "1024"]
+    Assertions:
+      - Assert: !Contains [["2048", "3072", "4096", "5120", "6144", "7168", "8192"], !Ref Memory]
+        AssertDescription: Fargate allows only 2048-8192 MiB of memory with 1024 CPU units (in steps of 1024).
+  CpuMemory2048:
+    RuleCondition: !Equals [!Ref Cpu, "2048"]
+    Assertions:
+      - Assert: !Contains [["4096", "5120", "6144", "7168", "8192", "9216", "10240", "11264", "12288", "13312", "14336", "15360", "16384"], !Ref Memory]
+        AssertDescription: Fargate allows only 4096-16384 MiB of memory with 2048 CPU units (in steps of 1024).
+  CpuMemory4096:
+    RuleCondition: !Equals [!Ref Cpu, "4096"]
+    Assertions:
+      - Assert: !Contains [["8192", "9216", "10240", "11264", "12288", "13312", "14336", "15360", "16384", "17408", "18432", "19456", "20480", "21504", "22528", "23552", "24576", "25600", "26624", "27648", "28672", "29696", "30720"], !Ref Memory]
+        AssertDescription: Fargate allows only 8192-30720 MiB of memory with 4096 CPU units (in steps of 1024).
+
+# ---------------------------------------------------------------------------
+# Conditions
+# ---------------------------------------------------------------------------
+Conditions:
+  McpIsReadOnly: !Equals [!Ref McpReadOnly, "true"]
+  UseBedrock: !Not [!Equals [!Join ["", !Ref BedrockModelArns], ""]]
+
+Resources:
+  # What Claude can do in AWS: call Bedrock, and read (then delete) its own run's token
+  # parameter. Whatever it does in GitHub comes from that token, not from this role.
+  TaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      Path: !Sub "${SsmPrefix}/"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ecs-tasks.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        # Only with BedrockModelArns: an empty Resource list would be invalid.
+        - !If
+          - UseBedrock
+          - PolicyName: bedrock
+            PolicyDocument:
+              Version: "2012-10-17"
+              Statement:
+                - Effect: Allow
+                  Action:
+                    - bedrock:InvokeModel
+                    - bedrock:InvokeModelWithResponseStream
+                  Resource: !Ref BedrockModelArns
+          - !Ref AWS::NoValue
+        - PolicyName: run-token
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - ssm:GetParameter
+                  - ssm:DeleteParameter
+                Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${TokenPrefix}/*"
+
+  TaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Sub "{{resolve:ssm:${SsmPrefix}/infra/family-prefix}}claude-code"
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      Cpu: !Ref Cpu
+      Memory: !Ref Memory
+      EphemeralStorage:
+        SizeInGiB: !Ref EphemeralStorageGiB
+      RuntimePlatform:
+        OperatingSystemFamily: LINUX
+        CpuArchitecture: !Ref CpuArchitecture
+      ExecutionRoleArn: !Sub "{{resolve:ssm:${SsmPrefix}/infra/execution-role-arn}}"
+      TaskRoleArn: !GetAtt TaskRole.Arn
+      ContainerDefinitions:
+        - Name: claude
+          Image: !Ref Image
+          Essential: true
+          StopTimeout: 30
+          # Claude is the task: when it exits, the sidecar is stopped with it.
+          DependsOn:
+            - ContainerName: github-mcp
+              Condition: START
+          Environment:
+            - !If
+              - UseBedrock
+              - Name: CLAUDE_CODE_USE_BEDROCK
+                Value: "1"
+              - !Ref AWS::NoValue
+            - Name: AWS_REGION
+              Value: !Ref AWS::Region
+            - Name: GITHUB_MCP_URL
+              Value: !Sub "http://localhost:${McpPort}/"
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Sub "{{resolve:ssm:${SsmPrefix}/infra/log-group}}"
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: claude
+
+        # No secrets and no token here: it uses the one each request carries. The image
+        # has no shell, so there is no container health check; the claude container
+        # starts once this one has started and Claude's MCP client retries until it listens.
+        - Name: github-mcp
+          Image: !Ref McpImage
+          Essential: true
+          Command:
+            - http
+            - !Sub "--port=${McpPort}"
+            - !Sub "--toolsets=${McpToolsets}"
+            - !If [McpIsReadOnly, "--read-only", !Ref "AWS::NoValue"]
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Sub "{{resolve:ssm:${SsmPrefix}/infra/log-group}}"
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: github-mcp
+
+Outputs:
+  TaskDefinitionArn:
+    Description: The task definition a workflow runs with ecs run-task.
+    Value: !Ref TaskDefinition
+
+  TaskRoleArn:
+    Description: The role Claude assumes in AWS.
+    Value: !GetAtt TaskRole.Arn
+
+  TokenPrefix:
+    Description: Where a workflow puts its per-run token, as <prefix>/<run id>.
+    Value: !Ref TokenPrefix
